@@ -14,15 +14,15 @@ The forward solve does not use automatic differentiation.
 
 ```sh
 julia --project=. -e 'using Pkg; Pkg.instantiate(;allow_autoprecomp=false); Pkg.pin(Pkg.PackageSpec(name="Enzyme", version=v"0.13.216"))'
-julia --project=. -t1 example_drivers/MISMIP_PLUS/glen_ice0_cpu.jl 4
+julia --project=. -t1 example_drivers/MISMIP_PLUS/glen_ice0_cpu.jl 8
 ```
 
 For subsequent runs on the same checkout, only the second command is needed.
 
-The first argument gives the horizontal spacing in kilometres. The second,
-optional argument sets the output directory. The default directory is
-`outputs/ice0_glen_4km` at 4 km. Repeating the same command replaces the two
-output files. To use the upstream verification grid, pass `8` in place of `4`.
+The first argument gives the horizontal spacing in kilometres. The default
+is WAVI's 8 km verification grid. Pass `4` for the finer grid. The optional
+second argument sets the output directory, which defaults to
+`outputs/ice0_glen_8km` at 8 km. Repeating a run replaces the two output files.
 
 ## Configuration
 
@@ -33,13 +33,22 @@ have zero normal velocity. The front stays at 640 km. WAVI uses Weertman
 sliding, Glen exponent 3, temperature 265.700709 K, uniform accumulation
 of 0.3 m of ice per year, zero basal melt and constant zero damage.
 
-Spin-up uses one Picard update per step for 10,000 years, following WAVI's
-forward verification example. Its time step is 0.5 years at 4 and 8 km and
-scales down on finer grids. The subsequent 100-year control resets the
-clock, carries over the fields and uses a 0.1-year time step. The driver
+Spin-up runs for 10,000 years by default with one Picard update every
+0.5 years. At 8 km, each velocity solve is followed by a single thickness
+step as in WAVI's verification example. At 4 km this produced oscillations
+near the front and extra grounding-line crossings. The finer grid therefore
+uses WAVI's thickness substeps of 0.01 years, holding velocity for 50 steps.
+Setting `super_implicitness` to 50 keeps the implicit correction on the
+0.5-year velocity interval. Check the reported thickness tendency and
+cross-channel symmetry before treating any spin-up as steady.
+
+The 100-year control resets the clock, carries over the fields and solves
+momentum at every 0.1-year step with the usual implicitness of 1. The driver
 requires the relative momentum residual to fall below 1e-7 in each control
-solve, with at most 300 Picard iterations. This convergence check applies to
-the control only.
+solve, with at most 300 Picard iterations. This check applies to the control
+only. For a separate continuation, `spin_stage(model, years, dt, velocity_every)`
+returns a simulation that `run_control(spin, outdir; spinup_years=...)`
+can use. Both functions advance the supplied model fields in place.
 
 ## Interpretation
 
@@ -47,7 +56,8 @@ the control only.
   rows straddling y = 0, interpolating the flotation crossing along each row.
   VAF uses WAVI's own height-above-flotation convention. The mass error is
   the change in total volume minus accumulated snowfall plus front export,
-  integrated over the control.
+  integrated over the control. The 50 m minimum thickness in WAVI can add
+  ice near the walls. This volume remains visible in `mass_error_km3`.
 - `ice0.nc` stores the bed and the start and end states. The depth-averaged
   velocities are on cell centres. Each snapshot includes thickness, the
   thickness tendency, grounded fraction and the grounding line in every row.

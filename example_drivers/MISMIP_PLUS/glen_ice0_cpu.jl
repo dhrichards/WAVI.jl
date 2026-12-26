@@ -8,7 +8,7 @@ using WAVI
 
 """Use the Ice0 verification geometry and parameters on a uniform CPU grid."""
 function make_model(dx_km)
-    dx_km in (1, 2, 4, 8) || error("Choose a resolution of 1, 2, 4 or 8 km")
+    dx_km in (4, 8) || error("Choose the 4 or 8 km Ice0 grid")
     nx, ny = 640 ÷ dx_km, 80 ÷ dx_km
     u0, v0 = falses(nx + 1, ny), falses(nx, ny + 1)
     u0[1, :] .= true
@@ -27,8 +27,10 @@ function geometry(m)
     # timestep! advances h after the velocity solve. Refresh HAF at the new time.
     WAVI.Processes.update_height_above_floatation!(m)
     g, f = m.grid, m.fields.gh
+    # A row with several crossings must not silently replace a missing row.
+    all(==(1), sum(diff(sign.(f.haf); dims=1) .== -2; dims=1)) ||
+        error("Expected one grounding line per row. Check shelf thickness and spin-up stability.")
     gl = WAVI.get_glx(m) ./ 1000
-    length(gl) == g.ny || error("Expected one grounding line per row")
     mid = g.ny ÷ 2
     return (; xgl_km=(gl[mid] + gl[mid+1])/2,
              vaf_km3=sum(x -> max(x, 0.0), f.haf)*g.dx*g.dy / 1e9,
@@ -75,23 +77,37 @@ function write_fields(path, m, initial, final, spinup_years)
     end
 end
 
-function spinup(; dx_km=4, spinup_years=10000)
-    spin_dt = min(0.5, dx_km / 8)
-    spin = Simulation(make_model(dx_km), TimesteppingParams(dt=spin_dt, end_time=Float64(spinup_years)))
+"""Advance a spin-up stage with one Picard update per velocity solve."""
+function spin_stage(model, years, dt, velocity_every)
+    # Keep the semi-implicit correction on the momentum time step while
+    # subcycling the centred thickness flux on the shelf.
+    solver = SolverParams(maxiter_picard=1, super_implicitness=Float64(velocity_every))
+    m = @set model.solver_params = solver
+    timing = TimesteppingParams(; dt, end_time=Float64(years), ntimesteps_velocity_update=velocity_every)
+    spin = Simulation(m, timing)
     @assert architecture(spin.model) isa CPU && spin.model.spec isa BasicSpec
-    @info "Glen spin-up" dx_km spinup_years spin_dt threads=Threads.nthreads()
-    for i in 1:spin.timestepping_params.n_iter_total
+    @info "Glen spin-up" dx_km=m.grid.dx/1000 years dt velocity_every threads=Threads.nthreads()
+    for i in 1:timing.n_iter_total
         timestep!(spin)
-        if i % round(Int, 1000/spin_dt) == 0
-            @info "Spin-up" year=spin.clock.time max_dhdt=maximum(abs, spin.model.fields.gh.dhdt)
+        if i % round(Int, 1000/dt) == 0 || i == timing.n_iter_total
+            f = spin.model.fields.gh
+            # The thickness field already includes the last step.
+            tendency = ifelse.(f.h .<= m.params.minimum_thickness, max.(0.0, f.dhdt), f.dhdt)
+            @info "Spin-up" year=spin.clock.time max_abs_dhdt=maximum(abs, tendency) max_asymmetry_m=maximum(abs, f.h .- reverse(f.h; dims=2))
+            flush(stderr)
         end
     end
     return spin
 end
 
-function run_control(spin, outdir)
+function spinup(; dx_km=8, spinup_years=10000)
+    # The 8 km verification step produces oscillations on the 4 km shelf.
+    dt, velocity_every = dx_km == 8 ? (0.5, 1) : (0.01, 50)
+    return spin_stage(make_model(dx_km), spinup_years, dt, velocity_every)
+end
+
+function run_control(spin, outdir; spinup_years=spin.clock.time)
     mkpath(outdir)
-    spinup_years = spin.clock.time
     # Keep the spun-up fields. Reset time and solve the momentum equation to tolerance.
     spun = spin.model
     strict = @set spun.solver_params = SolverParams(maxiter_picard=300, tol_picard=1e-7)
@@ -102,6 +118,9 @@ function run_control(spin, outdir)
     start = geometry(m)
     initial = snapshot(m)
     @info "Ice0 start" start
+    if abs(start.xgl_km - 450.0) > 10
+        @warn "Initial grounding line outside the 450 ± 10 km MISMIP+ target" xgl_km=start.xgl_km
+    end
     net_input = 0.0
     open(joinpath(outdir, "ice0.csv"), "w") do io
         println(io, "year,", join(keys(start), ","), ",mass_error_km3")
@@ -118,6 +137,7 @@ function run_control(spin, outdir)
                 state = geometry(m)
                 budget_error = state.volume_km3 - start.volume_km3 - net_input
                 println(io, i ÷ 10, ",", join(values(state), ","), ",", budget_error)
+                flush(io)
             end
         end
     end
@@ -133,13 +153,13 @@ function run_control(spin, outdir)
     return (; start, finish, max_resid)
 end
 
-function ice0(; dx_km=4, spinup_years=10000, outdir="outputs/ice0_glen_$(dx_km)km")
+function ice0(; dx_km=8, spinup_years=10000, outdir="outputs/ice0_glen_$(dx_km)km")
     spin = spinup(; dx_km, spinup_years)
-    return run_control(spin, outdir)
+    return run_control(spin, outdir; spinup_years)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    dx = isempty(ARGS) ? 4 : parse(Int, ARGS[1])
+    dx = isempty(ARGS) ? 8 : parse(Int, ARGS[1])
     folder = length(ARGS) >= 2 ? ARGS[2] : "outputs/ice0_glen_$(dx)km"
     @time ice0(; dx_km=dx, outdir=folder)
 end
