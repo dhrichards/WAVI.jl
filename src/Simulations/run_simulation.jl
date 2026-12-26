@@ -25,6 +25,9 @@ function timestep!(model::AbstractModel{T,N,S},
                    clock::Clock) where {T,N,S}
 
  
+    if model.fracture isa SaturationFracture && timestepping_params.ntimesteps_velocity_update != 1
+        throw(ArgumentError("SaturationFracture requires a momentum solve at each thickness step"))
+    end
     if mod(clock.n_iter, timestepping_params.ntimesteps_climate_forcing_update) == 0 #if we're at a number of timesteps to update the forcing files, do that
         update_model_climate_forcing!(model, clock)
     end
@@ -73,6 +76,15 @@ function update_thickness!(model::AbstractModel, timestepping_params)
     gh = model.fields.gh
     min_h = model.params.minimum_thickness
     dt = timestepping_params.dt
+
+    if model.fracture isa SaturationFracture
+        st = model.fracture.state
+        model.params.evolveShelves || throw(ArgumentError("SaturationFracture requires evolveShelves=true"))
+        dt == model.params.dt || throw(ArgumentError("Simulation and transport time steps differ"))
+        any(st.invalid) && error("Unstable ice-cover step. Reduce dt before advancing thickness.")
+        copyto!(st.cover, st.next_cover)
+        copyto!(st.history, st.next_history)
+    end
 
     if model.params.evolveShelves
         @. gh.h = ifelse(

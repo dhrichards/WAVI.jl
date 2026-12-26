@@ -35,6 +35,7 @@ Update the strain history stored in the model structure.
 update_strain_history!(model::AbstractModel{T,N};kwargs ...) where {T,N} = update_strain_history!(get_fracture(model),model; kwargs ...)
 
 include("./ConstantDamage.jl")
+include("./SaturationFracture.jl")
 include("./DruckerPragerPhaseField.jl")
 include("./ISMIP7hydrofracture.jl")
 include("./utils.jl")

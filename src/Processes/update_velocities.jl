@@ -17,9 +17,18 @@ Solve momentum equation to update the velocities, plus Picard iteration for non-
 
 """
 function update_velocities!(model::AbstractModel{T,N}) where {T,N}
-    @unpack solver_params = model
+    return solve_momentum!(model, model.fracture)
+end
 
+function solve_momentum!(model, ::AbstractFracture)
+    picard_solve!(model)
+    return model
+end
+
+function picard_solve!(model, mixing=nothing)
+    @unpack solver_params = model
     update_preconditioner!(model)
+    reset_saturation_mixing!(mixing)
 
     converged::Bool = false
     i_picard::Int64 = 0
@@ -31,11 +40,15 @@ function update_velocities!(model::AbstractModel{T,N}) where {T,N}
         inner_update!(model)
         
         converged, rel_resid = precondition!(model)
+        if !converged && mixing !== nothing
+            isfinite(rel_resid) || break
+            accelerate_saturation!(model, mixing, i_picard)
+        end
 
     end
     @debug "Solved momentum equation with residual $(round(rel_resid,sigdigits=3)) at iteration $(i_picard)"
 
-    return model
+    return converged, rel_resid, i_picard
 end
 
 
@@ -178,6 +191,7 @@ function get_rhs(model::AbstractModel{T,N}) where {T,N}
     get_rhs_dirichlet!(f3,model)
 
     rhs .= f1 .+ f2 .+ f3
+    add_membrane_rhs!(rhs, model, model.fracture)
 
     return rhs
 end
@@ -531,6 +545,7 @@ function update_rheological_operators!(model::AbstractModel{T,N}) where {T,N}
     hη = s.hη
     hη_c = s.hη_c
     @. hη = gh.h * gh.ηav
+    update_membrane!(hη, model, model.fracture)
     launch!(_avg_xy!, hη_c, hη; ndrange = size(hη_c))
 
     gh_diag = reshape(gh.dneghηav[].diag, gh.nxh, gh.nyh)
@@ -539,7 +554,7 @@ function update_rheological_operators!(model::AbstractModel{T,N}) where {T,N}
     gv_diag = reshape(gv.dnegβeff[].diag, gv.nxv, gv.nyv)
     gh_imp = reshape(gh.dimplicit[].diag, gh.nxh, gh.nyh)
 
-    @. gh_diag = ifelse(gh.mask, -gh.h * gh.ηav, zero(T))
+    @. gh_diag = ifelse(gh.mask, -hη, zero(T))
     @. gc_diag = ifelse(gc.mask, -hη_c, zero(T))
     @. gu_diag = ifelse(gu.mask, -gu.βeff, zero(T))
     @. gv_diag = ifelse(gv.mask, -gv.βeff, zero(T))

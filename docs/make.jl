@@ -54,6 +54,7 @@ physics_pages = [
     "Overview" => "physics/overview.md"
     "Governing Equations" => "physics/governing_equations.md"
     "Basal Melt Rate Parametrizations" => "physics/melting.md"
+    "Saturation and Opening" => "physics/saturation.md"
     #"Calving" => "physics/calving.md"
     #"Damage" => "physics/damage.md"
 ]

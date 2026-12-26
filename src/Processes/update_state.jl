@@ -206,6 +206,7 @@ glen_b_temperature_frozen(::NoThermoDynamics) = true
 
 glen_b_damage_frozen(::AbstractFracture) = false
 glen_b_damage_frozen(::ConstantDamage) = true
+glen_b_damage_frozen(::SaturationFracture) = true
 
 glen_b_is_frozen(model::AbstractModel) =
     glen_b_temperature_frozen(model.thermo_dynamics) &&
@@ -315,7 +316,9 @@ end
 
 Evaluate rate of change of thickness using mass conservation.
 """
-function update_dhdt!(model::AbstractModel)
+update_dhdt!(model::AbstractModel) = update_dhdt!(model, model.fracture)
+
+function update_dhdt!(model::AbstractModel, ::AbstractFracture)
     @unpack gh, gu, gv = model.fields
     backend = KA.get_backend(gh.h)
     s = stencil_scratch!(model)

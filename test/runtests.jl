@@ -16,6 +16,7 @@ end
 
 if group == "models" || group == "all"
     include("test_models.jl")
+    include("test_saturation.jl")
 end
 
 if group == "outputs" || group == "all"
