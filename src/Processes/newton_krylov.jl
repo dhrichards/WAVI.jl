@@ -26,7 +26,9 @@ function arnoldi_column!(ws,j)
     for _ in 1:2
         mul!(g,transpose(block),ws.w)
         mul!(ws.w,block,g,-1.,1.)
-        copyto!(copyhost,g)
+        # Use dense buffers and an explicit length for CUDA bulk transfers.
+        # Copying to or from a host view can fall back to scalar indexing.
+        copyto!(ws.hostdot,1,ws.dots,1,j)
         h .+= copyhost
     end
     beta = norm(ws.w)
@@ -77,7 +79,7 @@ function newton_direction!(ws,model,p,residual,forcing;cycles=4)
         coeff = view(ws.rhs,1:k)
         ldiv!(UpperTriangular(view(ws.H,1:k,1:k)), coeff)
         weights = view(ws.dots,1:k)
-        copyto!(weights,coeff)
+        copyto!(ws.dots,1,ws.rhs,1,k)
         mul!(ws.step,view(ws.Z,:,1:k),weights,1.,1.)
         newton_jvp!(ws.w,ws.step,model,ws)
         @. ws.w = residual - ws.w
