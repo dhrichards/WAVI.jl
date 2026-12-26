@@ -175,3 +175,5 @@ end
         @test cpu[2] ≈ gpu[2] rtol=1e-7
     end
 end
+
+include("test_newton.jl")

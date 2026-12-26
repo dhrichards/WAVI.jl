@@ -3,6 +3,9 @@
 using WAVI.Fracture: tensile_stress, saturation_response
 
 include("saturation_mixing.jl")
+include("newton_columns.jl")
+include("newton_operator.jl")
+include("newton_krylov.jl")
 
 update_membrane!(hη, model, ::AbstractFracture) = nothing
 add_membrane_rhs!(rhs, model, ::AbstractFracture) = nothing
@@ -22,14 +25,24 @@ function solve_momentum!(model, f::SaturationFracture)
     model.params.glen_n == 3 || throw(ArgumentError("SaturationFracture requires glen_n = 3"))
     st = f.state
     gh = model.fields.gh
+    newton = f.solver === :newton
+    if newton
+        model.sliding_law isa WeertmanSlidingLaw || throw(ArgumentError("Newton requires Weertman sliding"))
+        model.basal_hydrology isa NoHydrology || throw(ArgumentError("Newton requires NoHydrology"))
+        model.thermo_dynamics isa NoThermoDynamics || throw(ArgumentError("Newton requires NoThermoDynamics"))
+        model.sliding_law.reg_speed > 0 && model.params.glen_reg_strain_rate > 0 ||
+            throw(ArgumentError("Newton requires positive Glen and sliding regularisations"))
+        update_preconditioner!(model)
+    end
+    work = newton ? newton_workspace(model) : nothing
     mixing = nothing
     # Only promote intact cells after convergence. Never activate on a
     # transient high stress in a Picard iteration. Each pass adds >= 1 cell.
     for pass in 1:(length(gh.h) + 1)
-        if mixing === nothing && f.anderson_depth > 0 && maximum(st.history) >= 0.5
+        if !newton && mixing === nothing && f.anderson_depth > 0 && maximum(st.history) >= 0.5
             mixing = saturation_workspace(model, f.anderson_depth)
         end
-        converged, residual, iters = picard_solve!(model, mixing)
+        converged, residual, iters = newton ? newton_solve!(model,work) : picard_solve!(model,mixing)
         if !converged || !isfinite(residual)
             throw(SaturationConvergenceError(pass, iters, residual))
         end

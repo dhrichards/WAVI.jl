@@ -1,8 +1,8 @@
-# julia --project=driver -t1 saturation_ice0.jl cpu initial/2km.jld2 output/cpu [kPa] [steps] [dt]
-using WAVI, JLD2, LinearAlgebra
+# julia --project=driver -t1 saturation_ice0.jl cpu initial/2km.jld2 output/cpu [kPa] [steps] [dt] [newton|picard]
+using WAVI, JLD2, LinearAlgebra, Logging
 using WAVI.Utilities: stencil_scratch!
 
-function ice0_saturation(spec, input; strength_kpa=200., dt=0.1, steps=10)
+function ice0_saturation(spec, input; strength_kpa=200., dt=0.1, steps=10, solver=:newton)
     d = JLD2.load(input)
     nx, ny = size(d["h"])
     dx = 640000. / nx
@@ -15,7 +15,7 @@ function ice0_saturation(spec, input; strength_kpa=200., dt=0.1, steps=10)
                            initial_v_veloc=d["v"], initial_viscosity=d["eta"])
     params = Params(default_temperature=265.700709, default_damage=0., glen_n=3.,
                     accumulation_rate=0.3, default_thickness=100.)
-    fracture = SaturationFracture(strength=1000 * strength_kpa, beta=1e-6, nu=0.325, anderson_depth=28)
+    fracture = SaturationFracture(strength=1000 * strength_kpa, beta=1e-6, nu=0.325, anderson_depth=28, solver=solver)
     m = Model(grid, WAVI.mismip_plus_bed, spec; params, fracture, initial_conditions=ic,
               solver_params=SolverParams(maxiter_picard=2000, tol_picard=1e-7,
                                          nsmooth=2, tol_coarse=1e-4, maxiter_coarse=32),
@@ -59,8 +59,13 @@ function equilibrate_ice0(sim)
         update_state!(sim.model, sim.clock)
     catch e
         if !(e isa WAVI.Processes.SaturationConvergenceError &&
-             isfinite(e.residual) && sim.model.fracture.anderson_depth == 28)
+             isfinite(e.residual) && sim.model.fracture.solver === :picard &&
+             sim.model.fracture.anderson_depth == 28)
             rethrow()
+        end
+        log = current_logger()
+        if log isa Ice0SolverLog
+            log.outer += e.iterations
         end
         @warn "Retrying at the same time with a longer Anderson history" year=sim.clock.time residual=e.residual
         sim = @set sim.model.solver_params.maxiter_picard = 5000
@@ -70,30 +75,68 @@ function equilibrate_ice0(sim)
     return sim
 end
 
+# Use existing structured debug records, without GPU counters in the loop.
+mutable struct Ice0SolverLog <: AbstractLogger
+    parent::AbstractLogger
+    passes::Int
+    outer::Int
+    krylov::Int
+    damped::Int
+    new_flags::Int
+end
+Ice0SolverLog() = Ice0SolverLog(current_logger(),0,0,0,0,0)
+Logging.min_enabled_level(::Ice0SolverLog) = Logging.Debug
+Logging.catch_exceptions(::Ice0SolverLog) = false
+function Logging.shouldlog(l::Ice0SolverLog,level,mod,group,id)
+    if level == Logging.Debug
+        return mod === WAVI.Processes && group in (:saturation,:newton_krylov)
+    end
+    return level >= Logging.min_enabled_level(l.parent) &&
+           Logging.shouldlog(l.parent,level,mod,group,id)
+end
+function Logging.handle_message(l::Ice0SolverLog,level,msg,mod,group,id,file,line;kwargs...)
+    if msg == "Saturation equilibration"
+        l.passes += 1
+        l.outer += kwargs[:iters]
+        l.new_flags += kwargs[:n]
+    elseif msg == "Newton end"
+        l.krylov += kwargs[:total]
+    elseif msg == "Newton iteration"
+        l.damped += kwargs[:alpha] < 1
+    elseif level >= Logging.min_enabled_level(l.parent)
+        Logging.handle_message(l.parent,level,msg,mod,group,id,file,line;kwargs...)
+    end
+end
+
 function run_saturation(args)
-    3 <= length(args) <= 6 || error("Expected cpu|gpu INPUT OUTPUT [strength_kPa] [steps] [dt_years]")
+    3 <= length(args) <= 7 || error("Expected cpu|gpu INPUT OUTPUT [strength_kPa] [steps] [dt_years] [newton|picard]")
     mode, input, out = args[1:3]
     mode in ("cpu","gpu") || error("Backend must be cpu or gpu")
     ispath(out) && error("Select an unused output directory")
     strength_kpa = length(args) >= 4 ? parse(Float64,args[4]) : 200.
     steps = length(args) >= 5 ? parse(Int,args[5]) : 10
     dt = length(args) >= 6 ? parse(Float64,args[6]) : 0.1
+    solver = length(args) >= 7 ? Symbol(args[7]) : :newton
     steps >= 1 || error("Need at least one step")
     isfinite(dt) && dt > 0 || error("Need a finite positive time step")
     BLAS.set_num_threads(1)
     spec = mode == "gpu" ? GPUSpec() : BasicSpec()
-    sim = ice0_saturation(spec, input; strength_kpa, dt, steps)
+    sim = ice0_saturation(spec, input; strength_kpa, dt, steps, solver)
+    println("Ice0 solver ",solver,", backend ",mode,", strength ",strength_kpa," kPa")
     mkpath(out)
     open(joinpath(out,"summary.csv"),"w") do io
         println(io,"step,year,relative_residual,fractured_cells,opening_cells,two_axes,max_opening_per_year,min_cover,volume_km3")
         open(joinpath(out,"timing.csv"),"w") do timer
-            println(timer,"step,year,solve_seconds,transport_seconds,anderson_depth")
+            println(timer,"step,year,solve_seconds,transport_seconds,solver,anderson_depth,accepted_passes,outer_iterations,krylov_iterations,damped_steps,new_flags")
             arch = architecture(sim.model)
             # Exclude output. Report the cold start separately as state zero.
             for step in 0:steps
+                counts = Ice0SolverLog()
                 synchronise(arch)
                 start = time_ns()
-                sim = equilibrate_ice0(sim)
+                sim = with_logger(counts) do
+                    equilibrate_ice0(sim)
+                end
                 synchronise(arch)
                 solve = (time_ns() - start) * 1e-9
                 year = sim.clock.time
@@ -107,7 +150,9 @@ function run_saturation(args)
                     synchronise(arch)
                     transport = (time_ns() - start) * 1e-9
                 end
-                println(timer, join((step,year,solve,transport,sim.model.fracture.anderson_depth),","))
+                depth = solver === :picard ? sim.model.fracture.anderson_depth : 0
+                println(timer, join((step,year,solve,transport,solver,depth,counts.passes,
+                        counts.outer,counts.krylov,counts.damped,counts.new_flags),","))
                 flush(timer)
             end
         end

@@ -1,10 +1,10 @@
 # Floating-ice saturation and opening
 
-Select the law through the fracture keyword. The same code runs on a single CPU domain or a single CUDA device. For CUDA, load CUDA.jl and pass GPUSpec() to Model. The default ConstantDamage() path is unchanged.
+Select the law through the fracture keyword. The implementation targets a single CPU domain or one CUDA device. For CUDA, load CUDA.jl and pass GPUSpec() to Model. The default ConstantDamage() path is unchanged.
 
 ```julia
 using WAVI
-law = SaturationFracture(strength=200e3, beta=1e-6, nu=0.325)
+law = SaturationFracture(strength=200e3, beta=1e-6, nu=0.325, solver=:newton)
 m = Model(grid, bed, BasicSpec(); fracture=law,
           params=Params(glen_n=3.0, default_damage=0.0),
           solver_params=SolverParams(tol_picard=1e-7, maxiter_picard=2000))
@@ -12,7 +12,31 @@ m = Model(grid, bed, BasicSpec(); fracture=law,
 
 The executable example in `example_drivers/MISMIP_PLUS/saturation_ice0.jl` reads a staggered Ice0 checkpoint. Inputs use metres, years and pascals. Use an initially intact Glen state with no pre-existing scalar damage. Use one velocity solve per thickness step and enable shelf evolution.
 
-The Ice0 driver starts with an Anderson history of 28 and allows 2,000 Picard iterations per fracture check. If a finite residual exceeds tolerance at the limit, the driver retries once with a history of 56 and a limit of 5,000. The retry retains velocities and any converged fracture flags at the same time and thickness. Those settings persist on later steps. The tolerance stays at `1e-7`. The driver writes synchronised solve and transport times in `timing.csv` and excludes output. The first state includes compilation.
+The Ice0 driver selects `newton` by default. To reproduce the original accelerated iteration, pass `picard` as the last argument. The library constructor still defaults to `solver=:picard`. Set the target relative momentum residual through `tol_picard` for both solvers. The driver uses `1e-7`, two smoother sweeps and up to 32 coarse iterations per wavelet cycle.
+
+## Newton–Krylov
+
+The Newton path supports the Ice0 configuration with Glen exponent 3, Weertman sliding, fixed temperature and no evolving hydrology. At fixed geometry and fracture history it solves the velocity equation with a matrix-free Jacobian. Each accepted step decreases the norm of the full residual. Failed solves stop before cover and thickness advance.
+
+The tangent differentiates the local opening equation implicitly. It includes changes in principal values and in the orientation of the principal directions. At repeated eigenvalues it uses the isotropic limit. The staggered shear derivative includes both the original corner viscosity and the transpose-interpolated correction. The frozen WAVI operator supplies the remaining terms, including the implicit surface contribution.
+
+To make the residual independent of the order of trial velocities, the solver eliminates the local viscosity and basal speed at each evaluation. With `Q` the squared regularised shelf strain rate, `b` basal speed, `U` depth-averaged speed and `τ = βbed(b)b`, the local equations are
+
+```math
+Q\eta_k^3 + (\zeta_k\tau/2)^2\eta_k=(B_k/2)^3,
+\qquad b + F_2\tau = U,
+\qquad F_2 = H\sum_k w_k\zeta_k^2/\eta_k.
+```
+
+Differentiating these equations gives the drag and viscosity contributions to the Jacobian action. Fracture initiation is an outer check after momentum convergence. The derivative thus holds the current flag fixed during every line search, and opening is transported once per time step.
+
+Flexible GMRES uses WAVI's wavelet cycle as a right preconditioner. Its coarse CG solve can vary with the vector, so the algorithm stores the preconditioned directions. Set `krylov_dim` for the restart length (64 by default) and `max_newton` for the per-pass limit (50). Each update permits up to four Krylov cycles and 13 halvings. The basis is on the model backend. The small Hessenberg problem and Givens rotations run on the host. Memory for the two large bases scales as `(2*krylov_dim+1) * n_velocity` floating-point numbers.
+
+## Picard comparison
+
+With `picard` the Ice0 driver starts with an Anderson history of 28 and allows 2,000 Picard iterations per fracture check. If a finite residual exceeds tolerance at the limit, the driver retries once with a history of 56 and a limit of 5,000. This retry retains velocities and converged fracture flags at the same time and thickness. Those settings persist on later steps. No automatic solver switch takes place.
+
+The driver writes synchronised solve and transport times in `timing.csv` and excludes output. The first state includes compilation. The outer count is the number of Newton updates or Picard iterations, summed over passes. The Krylov count is the number of flexible GMRES iterations and excludes coarse CG work.
 
 ## Constitutive update
 
@@ -41,7 +65,7 @@ The shared opening parameter is `o = x³ − f₀³`. Add `β max(0, o − ((1+w
 
 ## Coupling and transport
 
-The ordinary WAVI operator with thickness weighted by cover supplies a Picard preconditioner. Each iteration adds the divergence correction for the full tensor and the change in shelf pressure to the right-hand side. The target floating membrane resultant is `c H (R − 2 Tf I)`. The shear correction uses the transpose of the corner-to-cell strain interpolation. The native corner shear discretisation and the existing semi-implicit surface term remain in the operator. Convergence is tested on the corrected momentum residual. Anderson acceleration starts only once ice has fractured. Set `anderson_depth=0` for plain Picard iteration. A failed solve raises an error before transport.
+The ordinary WAVI operator with thickness weighted by cover supplies the preconditioner. Each iteration adds the divergence correction for the full tensor and the change in shelf pressure to the right-hand side. The target floating membrane resultant is `c H (R − 2 Tf I)`. The shear correction uses the transpose of the corner-to-cell strain interpolation. The native corner shear discretisation and the existing semi-implicit surface term remain in the operator. Convergence is tested on the corrected momentum residual. In Picard mode Anderson acceleration starts only once ice has fractured. Set `anderson_depth=0` for plain Picard iteration. A failed solve raises an error before transport.
 
 The thickness field stores the local ice thickness `H`. Volume per unit horizontal area is `c H`. The cover equation is `D c/Dt = −c Ω` with `Ω` from the same local stress solve. The face volume flux is WAVI's face thickness times normal velocity times upwind cover. Accumulation and melt act on the covered fraction. Cover is bounded above by one and below by the fraction needed for flotation at fixed volume. Full ice cover can reground. WAVI's minimum-thickness limiter still applies after the volume update and can add mass.
 
@@ -62,4 +86,5 @@ Read `model.fracture.state` or request the nested fields by name in WAVI output.
 ```@docs
 WAVI.SaturationFracture
 WAVI.saturation_response
+WAVI.saturation_tangent
 ```

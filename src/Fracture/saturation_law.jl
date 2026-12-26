@@ -30,14 +30,14 @@ end
 # direction opens until the residual ice rates coincide, then both open.
 # Return principal stress mean and half difference divided by Tf, the
 # dimensionless trace of opening and the number of opening directions.
-@inline function principal_opening(a, b, beta)
+@inline function _principal_opening(a, b, beta)
     p = a + 0.5b
     B = 0.75b^2
     scale = cbrt(max(p^2 + B, floatmin(Float64)))
     trial = p / scale
     lower = 1 - ROUNDING_WIDTH
     if trial <= lower
-        return 1.5 * (a + b) / scale, 0.5 * (a - b) / scale, 0.0, 0
+        return 1.5 * (a + b) / scale, 0.5 * (a - b) / scale, 0.0, 0, trial
     end
     upper = max(1 + ROUNDING_WIDTH, cbrt(1 + max(p, a + b)))
     x = min(trial, upper)
@@ -58,10 +58,10 @@ end
         r = f^3 - v
         if abs(r) <= 1e-14 * max(1.0, abs(v)) || upper - lower <= 1.2e-15 * x
             if two
-                return 2f, 0.0, op, 2
+                return 2f, 0.0, op, 2, x
             end
             k = 1 / cbrt(den)
-            return (1.5X + 0.75b) * k, (0.5X - 0.75b) * k, op, 1
+            return (1.5X + 0.75b) * k, (0.5X - 0.75b) * k, op, 1, x
         end
         if r > 0
             upper = x
@@ -73,7 +73,12 @@ end
     end
     # Exceptions cannot be raised from a device kernel. Propagate failure to
     # the momentum residual and reject this solve on the host.
-    return NaN, NaN, NaN, -1
+    return NaN, NaN, NaN, -1, NaN
+end
+
+@inline function principal_opening(a, b, beta)
+    m, d, op, branch, _ = _principal_opening(a, b, beta)
+    return m, d, op, branch
 end
 
 """

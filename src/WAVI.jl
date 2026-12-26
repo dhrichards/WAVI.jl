@@ -137,7 +137,7 @@ using .Specs
 export BasicSpec, ThreadedSpec, GPUSpec, MPISpec
 
 using .Fracture
-export SaturationFracture, saturation_response
+export SaturationFracture, saturation_response, saturation_tangent
 export ConstantDamage, DruckerPragerPhaseField, ISMIP7Hydrofracture
 
 using .SlidingLaw
