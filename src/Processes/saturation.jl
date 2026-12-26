@@ -5,6 +5,7 @@ using WAVI.Fracture: tensile_stress, saturation_response
 include("saturation_mixing.jl")
 include("newton_columns.jl")
 include("newton_operator.jl")
+include("newton_direct.jl")
 include("newton_krylov.jl")
 
 update_membrane!(hη, model, ::AbstractFracture) = nothing
@@ -23,18 +24,28 @@ end
 
 function solve_momentum!(model, f::SaturationFracture)
     model.params.glen_n == 3 || throw(ArgumentError("SaturationFracture requires glen_n = 3"))
-    st = f.state
-    gh = model.fields.gh
-    newton = f.solver === :newton
+    direct = f.solver in (:direct, :pardiso)
+    newton = f.solver === :newton || direct
     if newton
         model.sliding_law isa WeertmanSlidingLaw || throw(ArgumentError("Newton requires Weertman sliding"))
         model.basal_hydrology isa NoHydrology || throw(ArgumentError("Newton requires NoHydrology"))
         model.thermo_dynamics isa NoThermoDynamics || throw(ArgumentError("Newton requires NoThermoDynamics"))
         model.sliding_law.reg_speed > 0 && model.params.glen_reg_strain_rate > 0 ||
             throw(ArgumentError("Newton requires positive Glen and sliding regularisations"))
-        update_preconditioner!(model)
+        direct || update_preconditioner!(model)
     end
-    work = newton ? newton_workspace(model) : nothing
+    work = direct ? direct_workspace(model) : newton ? newton_workspace(model) : nothing
+    try
+        return saturation_passes!(model,f,work)
+    finally
+        direct && release_direct!(work.direct.solver)
+    end
+end
+
+function saturation_passes!(model,f,work)
+    st = f.state
+    gh = model.fields.gh
+    newton = !isnothing(work)
     mixing = nothing
     # Only promote intact cells after convergence. Never activate on a
     # transient high stress in a Picard iteration. Each pass adds >= 1 cell.

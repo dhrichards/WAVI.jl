@@ -101,9 +101,13 @@ function newton_solve!(model,ws)
     while isfinite(rn) && rn >= tol*bn && rn > 0 && steps < model.fracture.max_newton
         steps += 1
         prepare_tangent!(ws,model)
-        p = get_preconditioner(model,get_op(model))
-        forcing = clamp(0.4*tol*bn/rn,0.12,0.45)
-        it,lin = newton_direction!(ws,model,p,r,forcing)
+        if hasproperty(ws,:direct)
+            it,lin = direct_direction!(ws,model,r)
+        else
+            p = get_preconditioner(model,get_op(model))
+            forcing = clamp(0.4*tol*bn/rn,0.12,0.45)
+            it,lin = newton_direction!(ws,model,p,r,forcing)
+        end
         total += it
         alpha = 1.
         accepted = false

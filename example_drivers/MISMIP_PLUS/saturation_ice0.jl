@@ -1,4 +1,4 @@
-# julia --project=driver -t1 saturation_ice0.jl cpu initial/2km.jld2 output/cpu [kPa] [steps] [dt] [newton|picard]
+# julia --project=driver -t1 saturation_ice0.jl cpu initial/2km.jld2 output/cpu [kPa] [steps] [dt] [newton|picard|direct|pardiso]
 using WAVI, JLD2, LinearAlgebra, Logging
 using WAVI.Utilities: stencil_scratch!
 
@@ -109,7 +109,7 @@ function Logging.handle_message(l::Ice0SolverLog,level,msg,mod,group,id,file,lin
 end
 
 function run_saturation(args)
-    3 <= length(args) <= 7 || error("Expected cpu|gpu INPUT OUTPUT [strength_kPa] [steps] [dt_years] [newton|picard]")
+    3 <= length(args) <= 7 || error("Expected cpu|gpu INPUT OUTPUT [strength_kPa] [steps] [dt_years] [newton|picard|direct|pardiso]")
     mode, input, out = args[1:3]
     mode in ("cpu","gpu") || error("Backend must be cpu or gpu")
     ispath(out) && error("Select an unused output directory")
@@ -117,6 +117,8 @@ function run_saturation(args)
     steps = length(args) >= 5 ? parse(Int,args[5]) : 10
     dt = length(args) >= 6 ? parse(Float64,args[6]) : 0.1
     solver = length(args) >= 7 ? Symbol(args[7]) : :newton
+    mode == "gpu" && solver in (:direct, :pardiso) &&
+        error("Direct Newton solvers require the CPU backend")
     steps >= 1 || error("Need at least one step")
     isfinite(dt) && dt > 0 || error("Need a finite positive time step")
     BLAS.set_num_threads(1)
@@ -166,6 +168,8 @@ if abspath(PROGRAM_FILE) == @__FILE__
         CUDA.functional() || error("CUDA device unavailable")
         CUDA.allowscalar(false)
         println("CUDA ", Base.pkgversion(CUDA), " on ", CUDA.name(CUDA.device()))
+    elseif length(ARGS) == 7 && ARGS[7] == "pardiso"
+        import MKL_jll
     end
     run_saturation(ARGS)
 end

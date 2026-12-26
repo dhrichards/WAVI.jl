@@ -53,6 +53,18 @@ function test_saturation_jacobian(spec)
     @test any(>(0),Array(m.fields.gh.τbed))
     P.prepare_tangent!(w,m)
     P.newton_jvp!(y,d,m,w)
+    if spec isa BasicSpec
+        t=@set m.fracture.solver=:direct
+        wd=P.direct_workspace(t)
+        P.newton_residual!(r,x,t,wd)
+        P.prepare_tangent!(wd,t)
+        mat=P.assemble_newton!(wd,t)
+        @test norm(mat*d-y) <= 1.e-11*norm(y)
+        for iter in 1:2
+            _,ratio=P.direct_direction!(wd,t,r)
+            @test ratio < 1.e-8
+        end
+    end
     h=1.e-5
     P.newton_residual!(plus,x+h*d,m,w)
     P.newton_residual!(minus,x-h*d,m,w)
@@ -76,6 +88,9 @@ end
     cpu=test_saturation_jacobian(BasicSpec())
     pic=saturation_shelf_model(BasicSpec(),SaturationFracture(strength=50e3))
     a,c=test_newton_shelf(BasicSpec())
+    direct=saturation_shelf_model(BasicSpec(),SaturationFracture(solver=:direct,strength=50e3))
+    @test a ≈ Array(direct.fields.gu.u) rtol=1.e-5
+    @test c ≈ Array(direct.fracture.state.cover) rtol=1.e-7
     @test a ≈ Array(pic.fields.gu.u) rtol=1.e-5
     @test c ≈ Array(pic.fracture.state.cover) rtol=1.e-7
     if Base.get_extension(WAVI,:WAVICUDAExt) !== nothing && gpu_device() isa GPU

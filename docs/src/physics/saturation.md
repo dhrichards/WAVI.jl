@@ -12,7 +12,7 @@ m = Model(grid, bed, BasicSpec(); fracture=law,
 
 The executable example in `example_drivers/MISMIP_PLUS/saturation_ice0.jl` reads a staggered Ice0 checkpoint. Inputs use metres, years and pascals. Use an initially intact Glen state with no pre-existing scalar damage. Use one velocity solve per thickness step and enable shelf evolution.
 
-The Ice0 driver selects `newton` by default. To reproduce the original accelerated iteration, pass `picard` as the last argument. The library constructor still defaults to `solver=:picard`. Set the target relative momentum residual through `tol_picard` for both solvers. The driver uses `1e-7`, two smoother sweeps and up to 32 coarse iterations per wavelet cycle.
+The Ice0 driver selects `newton` by default. To reproduce the original accelerated iteration, pass `picard` as the last argument. The library constructor still defaults to `solver=:picard`. Set the target relative momentum residual through `tol_picard` for all solvers. The driver uses `1e-7`, two smoother sweeps and up to 32 coarse iterations per wavelet cycle where applicable.
 
 ## Newton–Krylov
 
@@ -31,6 +31,19 @@ Q\eta_k^3 + (\zeta_k\tau/2)^2\eta_k=(B_k/2)^3,
 Differentiating these equations gives the drag and viscosity contributions to the Jacobian action. Fracture initiation is an outer check after momentum convergence. The derivative thus holds the current flag fixed during every line search, and opening is transported once per time step.
 
 Flexible GMRES uses WAVI's wavelet cycle as a right preconditioner. Its coarse CG solve can vary with the vector, so the algorithm stores the preconditioned directions. Set `krylov_dim` for the restart length (64 by default) and `max_newton` for the per-pass limit (50). Each update permits up to four Krylov cycles and 13 halvings. The basis is on the model backend. The small Hessenberg problem and Givens rotations run on the host. Memory for the two large bases scales as `(2*krylov_dim+1) * n_velocity` floating-point numbers.
+
+## Direct Newton on the CPU
+
+For the same Ice0 physics, pass `direct` or `pardiso` as the last driver argument. Both use double precision and a single CPU domain. The `direct` solver uses Julia's sparse LU (UMFPACK). The `pardiso` solver requires `MKL_jll` in the active project. The command-line driver loads it automatically. For programmatic use on a supported processor, load the extension explicitly.
+
+```julia
+using WAVI, MKL_jll
+law = SaturationFracture(strength=200e3, beta=1e-6, nu=0.325, solver=:pardiso)
+```
+
+The direct methods assemble the full nonsymmetric velocity Jacobian from the local derivatives used by Newton–Krylov. They bypass the wavelet cycle. The sparse pattern and symbolic analysis are reused across Newton updates and fracture checks within one momentum solve. Each correction gets fresh values and a new numerical factorisation. Memory use depends on fill during factorisation.
+
+The matrix uses the sign convention of `newton_jvp!`. Each correction is checked against that independent matrix-free action with a relative linear residual limit of `1e-6`. The outer tolerance, line search, activation checks and transport are unchanged. The Krylov count is zero. Enable debug logging for `newton_direct` to see assembly time, factorisation and solution time, and the linear residual for each update.
 
 ## Picard comparison
 

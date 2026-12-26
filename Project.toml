@@ -47,9 +47,11 @@ SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 UnPack = "3a884ed6-31ef-47d7-9d2a-63182c4928ed"
 
 [weakdeps]
+MKL_jll = "856f044c-d86e-5d09-b602-aeab76dc8ba7"
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 
 [extensions]
+WAVIMKLExt = "MKL_jll"
 WAVICUDAExt = "CUDA"
 
 [extras]

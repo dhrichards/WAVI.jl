@@ -12,6 +12,8 @@ tensile strength in Pa. Both beta and Poisson's ratio nu are dimensionless.
 Use solver=:newton for a matrix-free Newton solve with flexible GMRES,
 a line search and WAVI's wavelet preconditioner. krylov_dim sets the
 restart length and max_newton limits updates per activation pass.
+For an assembled CPU Jacobian use solver=:direct (sparse LU) or
+solver=:pardiso (requires loading MKL_jll).
 With solver=:picard set anderson_depth=0 to disable acceleration.
 The model allocates its own state when constructed. See
 `model.fracture.state` for H-grid fields including `cover`, `history`,
@@ -33,7 +35,7 @@ function SaturationFracture(; strength=200e3, beta=1e-6, nu=0.325, anderson_dept
     isfinite(beta) && beta >= 0 || throw(ArgumentError("beta must be finite and nonnegative"))
     0 <= nu < 0.5 || throw(ArgumentError("require 0 <= nu < 0.5"))
     anderson_depth isa Integer && anderson_depth >= 0 || throw(ArgumentError("anderson_depth must be a nonnegative integer"))
-    solver in (:picard, :newton) || throw(ArgumentError("solver must be :picard or :newton"))
+    solver in (:picard, :newton, :direct, :pardiso) || throw(ArgumentError("solver must be :picard, :newton, :direct or :pardiso"))
     krylov_dim isa Integer && krylov_dim > 0 || throw(ArgumentError("krylov_dim must be positive"))
     max_newton isa Integer && max_newton > 0 || throw(ArgumentError("max_newton must be positive"))
     return SaturationFracture(Float64(strength), Float64(beta), Float64(nu), Int(anderson_depth), solver, Int(krylov_dim), Int(max_newton), nothing)
