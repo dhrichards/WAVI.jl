@@ -108,10 +108,15 @@ end
 
 function sync_patch!(m,p,x,r,nb)
     (;sub,w,ind,U,J,I,V) = p
-    copyto!(sub.fields.gu.u,view(m.fields.gu.u,U,J))
-    copyto!(sub.fields.gv.v,view(m.fields.gv.v,I,V))
-    P.newton_residual!(w.w,view(x,ind),sub,w)
-    norm(w.w.-view(r,ind))/nb < 1.e-10 || error("Inconsistent local momentum residual")
+    sync_values!(p,view(m.fields.gu.u,U,J),view(m.fields.gv.v,I,V),view(x,ind),view(r,ind),nb)
+end
+
+function sync_values!(p,u,v,y,restricted,nb)
+    (;sub,w) = p
+    copyto!(sub.fields.gu.u,u)
+    copyto!(sub.fields.gv.v,v)
+    P.newton_residual!(w.w,y,sub,w)
+    norm(w.w.-restricted)/nb < 1.e-10 || error("Inconsistent local momentum residual")
 end
 
 # Keep the physical residual intact. Shift just the direction matrix.
@@ -144,7 +149,7 @@ function shifted!(w,z,m,shift,diag)
     P.newton_jvp!(w.w,z,m,w)
     @. w.w -= shift*diag*z
 end
-function block_step!(w,m,r,shift,diag,target,patches)
+function block_step!(w,m,r,shift,diag,target,patches,action! = shifted!)
     n = norm(r)
     fill!(w.rhs,0.)
     w.rhs[1] = n
@@ -153,12 +158,12 @@ function block_step!(w,m,r,shift,diag,target,patches)
     for j in axes(w.Z,2)
         z,y = view(w.Z,:,j),view(w.V,:,j)
         MK.run_phase!(w.direct.solver,33,w.direct.A.nzval,y,z)
-        shifted!(w,z,m,shift,diag)
+        action!(w,z,m,shift,diag)
         if !isempty(patches)
             for p in patches
                 patchsolve!(z,w,p,y)
             end
-            shifted!(w,z,m,shift,diag)
+            action!(w,z,m,shift,diag)
         end
         beta = P.arnoldi_column!(w,j)
         rel = P.rotate_column!(w,j)/n
@@ -169,7 +174,7 @@ function block_step!(w,m,r,shift,diag,target,patches)
     ldiv!(UpperTriangular(view(w.H,1:k,1:k)),coeff)
     mul!(w.step,view(w.Z,:,1:k),coeff)
     # Re-evaluate the actual linear defect using WAVI's Jacobian action.
-    shifted!(w,w.step,m,shift,diag)
+    action!(w,w.step,m,shift,diag)
     w.w .-= r
     k,norm(w.w)/n
 end
@@ -179,8 +184,16 @@ end
 # Every subsequent outer test is on the original full-domain equations.
 function correct!(m,p,x,r,nb,limit,target)
     sync_patch!(m,p,x,r,nb)
-    (;sub,w,ind) = p
-    y = x[ind]
+    y = x[p.ind]
+    info = local_solve!(p,y,nb,limit,target)
+    x[p.ind] .= y
+    return info
+end
+
+# After sync_values!, solve with local storage only. A worker never needs
+# to mutate or allocate a basin-sized velocity or residual vector.
+function local_solve!(p,y,nb,limit,target)
+    (;sub,w) = p
     f = copy(w.w)
     nr = norm(f)
     d,z = w.step,w.trial
@@ -229,7 +242,6 @@ function correct!(m,p,x,r,nb,limit,target)
         end
         done || break
     end
-    x[ind] .= y
     return updates,factors,probes
 end
 

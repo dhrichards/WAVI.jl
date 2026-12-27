@@ -20,14 +20,22 @@ end
 # Return derivatives of averaged viscosity and effective drag with
 # respect to Q and depth-averaged speed U, with bed speed eliminated.
 @kernel function _equilibrate_columns!(partials, eta, etaav, bed, drag, beta, stress,
-        B, zeta, weight, H, speed, strain, coeff, gf, mask, reg, exponent, epsb)
+        B, zeta, weight, H, speed, strain, coeff, gf, mask, reg, exponent, epsb, warm_start)
     i,j = @index(Global,NTuple)
     @inbounds if mask[i,j]
         C = coeff[i,j]*gf[i,j]
         U = speed[i,j]
         Q = strain[i,j]^2 + reg^2
         h = H[i,j]
+        # A warm start changes only the initial guess. Keep the bracket,
+        # convergence test and derivatives of the original column solve.
         b = U
+        if warm_start && C != 0
+            prior = bed[i,j]
+            if isfinite(prior) && 0 < prior < U
+                b = prior
+            end
+        end
         lo, hi = 0., U
         ok = false
         for _ in 1:40
@@ -79,7 +87,7 @@ end
     end
 end
 
-function newton_fields!(model,work)
+function newton_fields!(model,work; warm_start=false)
     gh, g = model.fields.gh, model.fields.g3d
     sl = model.sliding_law
     update_shelf_strain_rate!(model)
@@ -88,7 +96,7 @@ function newton_fields!(model,work)
     launch!(_equilibrate_columns!,work.partials,g.η,gh.ηav,gh.bed_speed,gh.drag_coefficient,
         gh.β,gh.τbed,g.glen_b,g.ζ,g.quadrature_weights,gh.h,gh.av_speed,gh.shelf_strain_rate,
         sl.drag_coefficient,gh.grounded_fraction,gh.mask,model.params.glen_reg_strain_rate,
-        1/sl.weertman_m-1,sl.reg_speed; ndrange=size(gh.h))
+        1/sl.weertman_m-1,sl.reg_speed,warm_start; ndrange=size(gh.h))
     update_quadrature_falpha!(model)
     update_βeff!(model)
     update_βeff_on_uv_grids!(model)

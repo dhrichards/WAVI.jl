@@ -122,9 +122,9 @@ function newton_jvp!(out,dir,model,w)
     return out
 end
 
-function newton_residual!(r,x,model,w)
+function newton_residual!(r,x,model,w; warm_start=false)
     set_velocities!(model,x)
-    newton_fields!(model,w)
+    newton_fields!(model,w; warm_start)
     rhs = get_rhs(model)
     get_resid!(r,x,get_op(model),rhs)
     return norm(r),norm(rhs)
