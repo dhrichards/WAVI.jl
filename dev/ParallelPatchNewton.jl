@@ -12,12 +12,20 @@ include("parallel/fronts.jl")
 include("parallel/workers.jl")
 include("parallel/device.jl")
 
+gpu_solve!(w,z,y) = w.lu.solve!(w.lu,z,y)
+
 function direction!(m,w,r,nb,x,diag,shift,patches,refresh,forcing)
     if refresh
         refresh_cpu!(m,w,x)
         A = P.assemble_newton!(w,m)
         PN.shift_matrix!(w,diag,shift)
         PN.constrain_step!(A,nothing,diag,w.corners,m)
+        if !isnothing(w.lu)
+            # Only the preconditioner can use Float32. Correct its action
+            # against the actual Float64 Jacobian, including the free front.
+            w.lu.factor!(w.lu,A)
+            return PN.block_step!(w,m,r,shift,diag,5.e-7,(),shifted!,gpu_solve!)
+        end
         P.solve_direct!(w.direct.solver,w.step,A,r)
         shifted!(w,w.step,m,shift,diag)
         w.w .-= r
@@ -26,36 +34,47 @@ function direction!(m,w,r,nb,x,diag,shift,patches,refresh,forcing)
     for p in patches
         PN.seed_patch!(m,p,x,r,nb,diag,shift)
     end
-    PN.block_step!(w,m,r,shift,diag,forcing,patches,shifted!)
+    solve! = isnothing(w.lu) ? PN.basin_solve! : gpu_solve!
+    PN.block_step!(w,m,r,shift,diag,forcing,patches,shifted!,solve!)
 end
 
 """
-    velocity!(cache; device=nothing, comm=nothing, boxes=nothing, reuse=false, reference=nothing)
+    velocity!(cache; device=nothing, lu=nothing, comm=nothing, boxes=nothing, reuse=false, reference=nothing)
 
 Solve on rank zero after updating geometry on all ranks. Other ranks call
 serve_patches!(model,comm) until rank zero calls stop_workers!(comm).
-Use a dedicated communicator. Reuse of an existing numerical factor is
-optional for intact ice only. Every accepted solve must pass the original
+Use a dedicated communicator. Pass a DeviceLU.workspace as lu to run
+the basin factorisation and solves on the GPU. With reuse=true the
+previous numerical factors precondition the current Jacobian. A stalled
+or rejected step triggers a fresh factor. Every accepted solve passes the original
 unshifted CPU residual, even with a device mirror. On failure restore the
 input velocity. The free-front rules run on the host for every backend.
 If the initial guess differs from the previous equilibrium, pass the
 latter as `reference` in free-face order. The default is the incoming
 velocity. This entry point never activates cells or advects ice.
 """
-function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
+function velocity!(cache; device=nothing,lu=nothing,comm=nothing,boxes=nothing,reuse=false,
                    max_steps=cache.model.fracture.max_newton,reference=nothing)
     m = cache.model
     cache.closed && error("Workspace has been closed")
     isnothing(comm) || MPI.Comm_rank(comm)==0 || error("Run the solver on rank zero")
-    w = (;cache.work...,device)
+    if !isnothing(lu)
+        isnothing(device) && error("GPU factors require a CUDA mirror")
+        lu.cache === cache || error("Use a separate GPU factor per workspace")
+        lu.handle[] != C_NULL || error("GPU factor is closed")
+        lu.bind!(lu)
+    end
+    w = (;cache.work...,device,lu)
     tol = m.solver_params.tol_picard
     z = w.trial
     source = copy(P.get_start_guess(m))
     ref = isnothing(reference) ? source : PN.checked_reference(reference,source)
     x,r = copy(source),similar(source)
     opening = any(>=(0.5),m.fracture.state.history)
-    reuse && (opening || !w.direct.solver.started) &&
-        error("Reuse requires intact ice and a previous factorisation")
+    if reuse
+        ready = isnothing(lu) ? w.direct.solver.started : lu.ready[]
+        ready || error("Reuse requires a previous numerical factorisation")
+    end
     boxes = isnothing(boxes) ? (opening ? auto_boxes(m) : []) : boxes
     shift = opening ? 1.e-5 : 1.e-8
     patches = Any[]
@@ -67,8 +86,17 @@ function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
         fill!((isnothing(device) ? m : device.m).fields.gh.bed_speed,0.)
         corners = PN.OpeningCorner[]
         if opening
-            initial_n,initial_b = P.newton_residual!(r,x,m,w)
-            corners = PN.opening_corners(m,r)
+            if isnothing(device)
+                initial_n,initial_b = P.newton_residual!(r,x,m,w)
+            else
+                # The boundary test needs only the two stress and face-drag
+                # fields in addition to the residual already returned.
+                initial_n,initial_b = evaluate!(r,x,m,w)
+                copy_drag!(m,device)
+                copyto!(m.fracture.state.Rxx,device.m.fracture.state.Rxx)
+                copyto!(m.fracture.state.Ryy,device.m.fracture.state.Ryy)
+            end
+            corners = PN.opening_corners(m,r;include_straight=true)
             PN.project_trial!(m,x,corners)
         end
         w = (;w...,corners)
@@ -139,10 +167,12 @@ function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
             end
             push!(history,nr/nb)
         end
-        # Recompute from the canonical column guess with all original CPU
-        # operators. This also restores every diagnostic on the host.
+        # Select the zero-strain motion before one independent, unshifted
+        # CPU check. A rigid shift changes neither strain nor basal drag.
+        isnothing(device) || copy_drag!(m,device)
+        nm,drift = nr<tol*nb ? PN.anchor_motion!(x,ref,m) : (0,0.)
         nr,nb = P.newton_residual!(r,x,m,w)
-        nr,nb,front = PN.finish_front!(m,w,x,ref,r,nr,nb)
+        front = PN.front_stats(corners,m,nm,drift)
         ok = isfinite(nr) && isfinite(nb) && nb>0 && nr<tol*nb
         push!(cache.stats,(;initial_relative,relative=nr/nb,ok,updates=ng,factors=nf,
             krylov=nk,patch_updates=used,patch_factors=nl,patch_trials=na,

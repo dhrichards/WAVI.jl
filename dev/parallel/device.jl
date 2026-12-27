@@ -81,3 +81,9 @@ function refresh_cpu!(m,w,x)
     copyto!(m.fields.gh.dimplicit[].diag,g.fields.gh.dimplicit[].diag)
     copyto!(m.fields.gh.av_speed,g.fields.gh.av_speed)
 end
+
+function copy_drag!(m,d)
+    copyto!(m.fields.gu.βeff,d.m.fields.gu.βeff)
+    copyto!(m.fields.gv.βeff,d.m.fields.gv.βeff)
+    nothing
+end

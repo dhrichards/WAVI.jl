@@ -137,7 +137,7 @@ function seed_patch!(m,p,x,r,nb,diag,shift)
     A = assemble!(w,p.sub)
     shift_matrix!(w,view(diag,p.ind),shift)
     # Match the global tangent on any free corners in the local preconditioner.
-    plan = opening_corners(p.sub,w.w)
+    plan = opening_corners(p.sub,w.w;include_straight=true)
     constrain_step!(A,nothing,view(diag,p.ind),plan,p.sub)
     P.solve_direct!(w.direct.solver,w.step,A,w.w)
 end
@@ -155,7 +155,11 @@ function shifted!(w,z,m,shift,diag)
     @. w.w -= shift*diag*z
     hasproperty(w,:corners) && constrain_product!(w.w,z,diag,w.corners,m)
 end
-function block_step!(w,m,r,shift,diag,target,patches,action! = shifted!)
+function basin_solve!(w,z,y)
+    MK.run_phase!(w.direct.solver,33,w.direct.A.nzval,y,z)
+end
+
+function block_step!(w,m,r,shift,diag,target,patches,action! = shifted!,solve! = basin_solve!)
     n = norm(r)
     fill!(w.rhs,0.)
     w.rhs[1] = n
@@ -163,7 +167,7 @@ function block_step!(w,m,r,shift,diag,target,patches,action! = shifted!)
     k,rel = 0,1.
     for j in axes(w.Z,2)
         z,y = view(w.Z,:,j),view(w.V,:,j)
-        MK.run_phase!(w.direct.solver,33,w.direct.A.nzval,y,z)
+        solve!(w,z,y)
         action!(w,z,m,shift,diag)
         if !isempty(patches)
             for p in patches
@@ -201,7 +205,7 @@ end
 function local_solve!(p,y,nb,limit,target)
     (;sub,w) = p
     f = copy(w.w)
-    corners = opening_corners(sub,f)
+    corners = opening_corners(sub,f;include_straight=true)
     if !isempty(corners)
         project_trial!(sub,y,corners)
         P.newton_residual!(f,y,sub,w)
@@ -309,7 +313,7 @@ function P.newton_solve!(m,cache::Workspace; reference=nothing)
         nr,nb = P.newton_residual!(r,x,m,w)
         initial_relative = nr/nb
         opening = any(>=(0.5),m.fracture.state.history)
-        corners = opening ? opening_corners(m,r) : OpeningCorner[]
+        corners = opening ? opening_corners(m,r;include_straight=true) : OpeningCorner[]
         w = (;w...,corners)
         if !isempty(corners)
             project_trial!(m,x,corners)

@@ -85,7 +85,8 @@ function anchor_motion!(x,ref,m)
     count,maximum(abs,drift)
 end
 
-# One outward u and one outward v face, both free. Their opposite faces
+# An exposed corner has two free normals. A straight segment has only
+# one, with zero sign and index for the absent normal. Opposite faces
 # may be prescribed. There is no staggered shear point on the ocean side.
 struct OpeningCorner
     i::Int
@@ -99,7 +100,7 @@ struct OpeningCorner
     ef::Float64
 end
 
-function opening_corners(m,r)
+function opening_corners(m,r; include_straight=false)
     gh,gu,gv,g = m.fields.gh,m.fields.gu,m.fields.gv,m.fields.g3d
     st,s = m.fracture.state,WAVI.Utilities.stencil_scratch!(m)
     H,p = gh.mask,m.params
@@ -112,18 +113,39 @@ function opening_corners(m,r)
         H[i,j] && gh.grounded_fraction[i,j]==0 && st.history[i,j]>=.5 || continue
         a = Int(ice(i-1,j))-Int(ice(i+1,j))
         b = Int(ice(i,j-1))-Int(ice(i,j+1))
-        a*b==0 && continue
-        u,v = um[i+(a>0),j],vm[i,j+(b>0)]
-        u>0 && v>0 || continue
-        iszero(gu.βeff[i+(a>0),j]) && iszero(gv.βeff[i,j+(b>0)]) || continue
-        v += gu.ni
-        tf = scale*gh.h[i,j]
-        h = gh.h[i,j]*st.cover[i,j]
-        h>0 && tf>0 || continue
-        # Verify ocean pressure on both free faces with the current loads.
-        tx = st.Rxx[i,j]-a*r[u]*dx/h
-        ty = st.Ryy[i,j]-b*r[v]*dy/h
-        max(abs(tx-2tf),abs(ty-2tf)) <= 1.e-9*tf || continue
+        if a*b==0
+            # A straight free face can set the trace when both directions open.
+            # Require interior tangential neighbours and a positive plateau slope.
+            include_straight && abs(a)+abs(b)==1 && m.fracture.beta>0 || continue
+            if a!=0
+                ice(i,j-1) && ice(i,j+1) || continue
+                u,v=um[i+(a>0),j],0
+                u>0 && iszero(gu.βeff[i+(a>0),j]) || continue
+                face,stress,ds=u,st.Rxx[i,j],a*dx
+            else
+                ice(i-1,j) && ice(i+1,j) || continue
+                u,v=0,vm[i,j+(b>0)]
+                v>0 && iszero(gv.βeff[i,j+(b>0)]) || continue
+                v+=gu.ni
+                face,stress,ds=v,st.Ryy[i,j],b*dy
+            end
+            tf=scale*gh.h[i,j]
+            h=gh.h[i,j]*st.cover[i,j]
+            h>0 && tf>0 || continue
+            abs(stress-ds*r[face]/h-2tf)<=1.e-9*tf || continue
+        else
+            u,v = um[i+(a>0),j],vm[i,j+(b>0)]
+            u>0 && v>0 || continue
+            iszero(gu.βeff[i+(a>0),j]) && iszero(gv.βeff[i,j+(b>0)]) || continue
+            v += gu.ni
+            tf = scale*gh.h[i,j]
+            h = gh.h[i,j]*st.cover[i,j]
+            h>0 && tf>0 || continue
+            # Verify ocean pressure on both free faces with the current loads.
+            tx = st.Rxx[i,j]-a*r[u]*dx/h
+            ty = st.Ryy[i,j]-b*r[v]*dy/h
+            max(abs(tx-2tf),abs(ty-2tf)) <= 1.e-9*tf || continue
+        end
         B = sum(k->g.quadrature_weights[k]*g.glen_b[i,j,k],axes(g.glen_b,3))
         ef = (tf/B)^3
         isfinite(ef) && ef>0 || error("Invalid floating-front strain scale")
@@ -183,12 +205,46 @@ function corner_shear(m,c)
     .25*((U[l+1,k+1]-U[l+1,k])/m.grid.dy+(V[l+1,k+1]-V[l,k+1])/m.grid.dx)
 end
 
+# For one exposed normal, only its own value is unknown in the trace.
+# If the implied strain has a principal gap <= L*E the isotropic stress
+# enforces exactly tr(D) = E*(16/9+L). The other branch uses the original
+# row. No shear corner samples the outward face.
+function straight_row(m,c)
+    (;i,j,a,b) = c
+    U,V,C = m.fields.gu.u,m.fields.gv.v,m.fields.gc.mask
+    dx,dy=m.grid.dx,m.grid.dy
+    gamma=0.
+    for t in j-1:j, l in i-1:i
+        if checkbounds(Bool,C,l,t) && C[l,t]
+            gamma += .25*((U[l+1,t+1]-U[l+1,t])/dy+(V[l+1,t+1]-V[l,t+1])/dx)
+        end
+    end
+    L = WAVI.Fracture.PLATEAU_OPENING
+    trace = c.ef*(L+16/9)
+    tang = a!=0 ? (V[i,j+1]-V[i,j])/dy : (U[i+1,j]-U[i,j])/dx
+    hypot(trace-2tang,gamma)<=L*c.ef || return nothing
+    s = WAVI.Utilities.stencil_scratch!(m)
+    if a!=0
+        t0,t1=s.gv_inner_index_map[i,j],s.gv_inner_index_map[i,j+1]
+        vi(q)=q==0 ? 0 : q+m.fields.gu.ni
+        return (c.u,c.iu,U[i+(a<0),j]+a*dx*(trace-tang),vi(t0),vi(t1),a*dx/dy)
+    else
+        t0,t1=s.gu_inner_index_map[i,j],s.gu_inner_index_map[i+1,j]
+        return (c.v,c.iv,V[i,j+(b<0)]+b*dy*(trace-tang),Int(t0),Int(t1),b*dy/dx)
+    end
+end
+
 function project_trial!(m,x,corners)
     isempty(corners) && return
     P.set_velocities!(m,x)
     U,V = m.fields.gu.u,m.fields.gv.v
     for c in corners
         (;i,j,a,b) = c
+        if a*b==0
+            row=straight_row(m,c)
+            isnothing(row) || (x[row[1]]=row[3])
+            continue
+        end
         rate,_ = corner_rate(c.ef,corner_shear(m,c),m.fracture.beta)
         x[c.u] = U[i+(a<0),j]+a*m.grid.dx*rate
         x[c.v] = V[i,j+(b<0)]+b*m.grid.dy*rate
@@ -197,6 +253,14 @@ end
 
 function constrain_product!(out,z,scale,corners,m)
     for c in corners
+        if c.a*c.b==0
+            row=straight_row(m,c)
+            if !isnothing(row)
+                i,inner,_,t0,t1,q=row
+                out[i]=scale[i]*((inner>0 ? z[inner] : 0.)+q*((t0>0 ? z[t0] : 0.)-(t1>0 ? z[t1] : 0.))-z[i])
+            end
+            continue
+        end
         _,slope = corner_rate(c.ef,corner_shear(m,c),m.fracture.beta)
         dg = 0.
         for (k,g) in shear_columns(m,c)
@@ -211,6 +275,21 @@ end
 # Replace only the outward direction rows. The physical residual retains every face.
 function constrain_step!(A,f,scale,active,m)
     for c in active
+        if c.a*c.b==0
+            row=straight_row(m,c)
+            if !isnothing(row)
+                i,inner,_,t0,t1,q=row
+                for k in nzrange(A,i)
+                    A[i,rowvals(A)[k]]=0.
+                end
+                isnothing(f) || (f[i]=0.)
+                A[i,i]=-scale[i]
+                inner>0 && (A[i,inner]=scale[i])
+                t0>0 && (A[i,t0]=scale[i]*q)
+                t1>0 && (A[i,t1]=-scale[i]*q)
+            end
+            continue
+        end
         _,slope = corner_rate(c.ef,corner_shear(m,c),m.fracture.beta)
         shear = shear_columns(m,c)
         for (i,inner,factor) in ((c.u,c.iu,c.a*m.grid.dx),(c.v,c.iv,c.b*m.grid.dy))
@@ -228,6 +307,12 @@ function constrain_step!(A,f,scale,active,m)
     end
 end
 
+function front_stats(plan,m,nmodes,drift)
+    corners = count(c->c.a*c.b!=0,plan)
+    straight = count(c->c.a*c.b==0 && !isnothing(straight_row(m,c)),plan)
+    (;corners,straight,modes=nmodes,drift)
+end
+
 function finish_front!(m,w,x,ref,r,nr,nb)
     nmodes,drift = 0,0.
     if nr<m.solver_params.tol_picard*nb
@@ -236,7 +321,7 @@ function finish_front!(m,w,x,ref,r,nr,nb)
             nr,nb = P.newton_residual!(r,x,m,w)
         end
     end
-    return nr,nb,(;corners=length(w.corners),modes=nmodes,drift)
+    return nr,nb,front_stats(w.corners,m,nmodes,drift)
 end
 
 function checked_reference(ref,x)

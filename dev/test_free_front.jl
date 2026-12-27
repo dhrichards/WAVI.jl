@@ -105,3 +105,68 @@ end
         end
     end
 end
+
+@testset "Straight edges, all directions and two-direction validity" begin
+    api = WAVI.Processes
+    pn = PatchNewton
+    for (a,b) in ((1,0),(-1,0),(0,1),(0,-1))
+        nx,ny = 16,8
+        i,j = (a==1 ? nx : a==-1 ? 1 : 8),(b==1 ? ny : b==-1 ? 1 : 4)
+        uf,vf = trues(nx+1,ny),trues(nx,ny+1)
+        uf[i:i+1,j] .= false
+        vf[i,j:j+1] .= false
+        g = Grid(;nx,ny,nσ=4,dx=1000.,dy=750.,u_isfixed=uf,v_isfixed=vf)
+        p = Params(default_thickness=200.,default_temperature=265.700709,accumulation_rate=0.)
+        ic = InitialConditions(initial_thickness=fill(200.,nx,ny),
+            initial_u_veloc=zeros(nx+1,ny),initial_v_veloc=zeros(nx,ny+1))
+        m = Model(g,fill(-900.,nx,ny),BasicSpec();params=p,
+            fracture=SaturationFracture(solver=:pardiso),initial_conditions=ic,
+            solver_params=SolverParams(super_implicitness=0.,tol_picard=1e-8))
+        for update! in (api.update_surface_elevation!,api.update_geometry_on_uv_grids!,
+                        api.update_height_above_floatation!,api.update_grounded_fraction_on_huv_grids!,
+                        api.update_dsdh!)
+            update!(m)
+        end
+        m.fracture.state.history[i,j] = 1.
+        m.fracture.state.cover[i,j] = .7
+        c = pn.Workspace(m)
+        try
+            x = copy(api.get_start_guess(m))
+            r = similar(x)
+            api.newton_residual!(r,x,m,c.work)
+            @test isempty(pn.opening_corners(m,r))
+            plan = pn.opening_corners(m,r;include_straight=true)
+            face = only(plan)
+            @test (face.a,face.b)==(a,b)
+            # With zero tangential strain, assuming two opening directions
+            # would be inconsistent. Leave the original normal row alone.
+            @test isnothing(pn.straight_row(m,face))
+            pn.project_trial!(m,x,plan)
+            @test all(iszero,x)
+            E = face.ef
+            tr = E*(16/9+WAVI.Fracture.PLATEAU_OPENING)
+            x .= [0.,g.dx*tr/2,0.,g.dy*tr/2]
+            k = a!=0 ? face.u : face.v
+            target = x[k]
+            x[k] += .03
+            pn.project_trial!(m,x,plan)
+            @test x[k]≈target atol=1.e-11
+            api.newton_residual!(r,x,m,c.work)
+            @test abs(r[k])<1e-6
+            @test m.fracture.state.branch[i,j]==2
+            z = [.7,-.2,.3,.6]
+            out = similar(x)
+            scale = ones(length(x))
+            A = pn.assemble!(c.work,m)
+            pn.constrain_step!(A,nothing,scale,plan,m)
+            pn.constrain_product!(out,z,scale,plan,m)
+            @test (A*z)[k]≈out[k] atol=1.e-12
+            xp,xm = x .+ 1.e-6.*z,x .- 1.e-6.*z
+            pn.project_trial!(m,xp,plan)
+            pn.project_trial!(m,xm,plan)
+            @test (xp[k]-xm[k])/2.e-6-z[k]≈out[k] atol=1.e-7
+        finally
+            pn.close!(c)
+        end
+    end
+end
