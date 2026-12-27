@@ -65,10 +65,13 @@ The first factorisation performs symbolic analysis. Keep the workspace
 on the same CUDA device and Julia task. Call close! in a finally block.
 Set WAVI_CUDSS before including this module to select libcudss.so.1.
 """
-function workspace(cache;precision=Float32)
+workspace(cache;precision=Float32) = workspace_matrix(cache.work.direct.A,cache;precision)
+
+"""Allocate a cuDSS session for a square matrix with fixed sparsity and Int32 indices."""
+function workspace_matrix(A,cache=nothing;precision=Float64)
     version()==1 || error("Requires cuDSS 1.x")
     precision in (Float32,Float64) || error("Unsupported precision")
-    A=cache.work.direct.A
+    size(A,1)==size(A,2) || error("Expected a square matrix")
     n=size(A,1)
     @assert eltype(A.colptr)==Int32 && eltype(rowvals(A))==Int32
     # cuDSS takes CSR. Cache the permutation from the fixed CSC pattern.
