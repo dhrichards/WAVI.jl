@@ -704,6 +704,10 @@ How much of one cell quarter sits above zero (0 to 1).
     den = flip ? (z2 - z1) : (z3 - z1)
     a = -(flip ? (z3 - z1) : (z2 - z1)) / den
     b = -T(2) * z1 / den
+    # For a constant transverse height, integrate the one-dimensional cut.
+    if iszero(a)
+        return den > 0 ? clamp(one(T)-b,zero(T),one(T)) : clamp(b,zero(T),one(T))
+    end
     a1 = T(0.5) * (b * b) / a
     a2 = T(0.5) * ((one(T) - b) * (one(T) - b)) / a
     a3 = T(0.5) * a + b
@@ -729,13 +733,10 @@ How much of one cell quarter sits above zero (0 to 1).
     else
         one(T)
     end
-    if b < 0
-        area = one(T) - area
-    end
-    if z1 < 0
-        area = one(T) - area
-    end
-    return area
+    # area integrates the part below the zero contour. The sign of the
+    # slope determines which side is grounded even at z1 == ±0, where
+    # both z1 < 0 and b < 0 lose that information.
+    return den > 0 ? one(T) - area : area
 end
 
 @inline function _neighbour_z(z, mask, i, j, i_nb, j_nb)

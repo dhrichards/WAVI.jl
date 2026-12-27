@@ -154,6 +154,11 @@ function _interp_h_to_uv!(dest_u, dest_v, src_h, mask_h, mask_u, mask_v, src_cro
     return nothing
 end
 
+@inline function _flotation_height(h, hfloat, rtol)
+    dh = h - hfloat
+    return abs(dh) <= rtol * max(one(h), abs(h)) ? zero(h) : dh
+end
+
 """
     update_height_above_floatation!(model::AbstractModel)
 
@@ -165,7 +170,11 @@ function update_height_above_floatation!(model::AbstractModel)
     # Do not broadcast `params`: it holds host Matrix fields and cannot enter a GPU kernel.
     ρ = params.density_ocean / params.density_ice
     sea = params.sea_level_wrt_geoid
-    @. gh.haf = gh.h - ρ * (sea - gh.b)
+    # Transport can put neighbouring cells exactly at flotation. Roundoff
+    # in H - Hfloat must not create a spurious slope across a level patch.
+    # Only this diagnostic is canonicalised. H and cH are unchanged.
+    rtol = 8 * eps(eltype(gh.h))
+    @. gh.haf = _flotation_height(gh.h, ρ * (sea - gh.b), rtol)
     return model
 end
 
