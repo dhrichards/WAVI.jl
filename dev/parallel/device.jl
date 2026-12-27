@@ -57,6 +57,7 @@ function shifted!(w,z,m,shift,diag)
     P.newton_jvp!(d.w.w,d.w.step,d.m,d.w)
     copyto!(w.w,d.w.w)
     @. w.w -= shift*diag*z
+    hasproperty(w,:corners) && PN.constrain_product!(w.w,z,diag,w.corners,m)
 end
 # Bring only the fields consumed by WAVI's CPU sparse assembly across PCIe.
 function refresh_cpu!(m,w,x)

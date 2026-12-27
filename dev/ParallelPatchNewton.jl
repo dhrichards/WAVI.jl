@@ -17,6 +17,7 @@ function direction!(m,w,r,nb,x,diag,shift,patches,refresh,forcing)
         refresh_cpu!(m,w,x)
         A = P.assemble_newton!(w,m)
         PN.shift_matrix!(w,diag,shift)
+        PN.constrain_step!(A,nothing,diag,w.corners,m)
         P.solve_direct!(w.direct.solver,w.step,A,r)
         shifted!(w,w.step,m,shift,diag)
         w.w .-= r
@@ -29,17 +30,20 @@ function direction!(m,w,r,nb,x,diag,shift,patches,refresh,forcing)
 end
 
 """
-    velocity!(cache; device=nothing, comm=nothing, boxes=nothing, reuse=false)
+    velocity!(cache; device=nothing, comm=nothing, boxes=nothing, reuse=false, reference=nothing)
 
 Solve on rank zero after updating geometry on all ranks. Other ranks call
 serve_patches!(model,comm) until rank zero calls stop_workers!(comm).
 Use a dedicated communicator. Reuse of an existing numerical factor is
 optional for intact ice only. Every accepted solve must pass the original
 unshifted CPU residual, even with a device mirror. On failure restore the
-input velocity. This entry point never activates cells or advects ice.
+input velocity. The free-front rules run on the host for every backend.
+If the initial guess differs from the previous equilibrium, pass the
+latter as `reference` in free-face order. The default is the incoming
+velocity. This entry point never activates cells or advects ice.
 """
 function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
-                   max_steps=cache.model.fracture.max_newton)
+                   max_steps=cache.model.fracture.max_newton,reference=nothing)
     m = cache.model
     cache.closed && error("Workspace has been closed")
     isnothing(comm) || MPI.Comm_rank(comm)==0 || error("Run the solver on rank zero")
@@ -47,6 +51,7 @@ function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
     tol = m.solver_params.tol_picard
     z = w.trial
     source = copy(P.get_start_guess(m))
+    ref = isnothing(reference) ? source : PN.checked_reference(reference,source)
     x,r = copy(source),similar(source)
     opening = any(>=(0.5),m.fracture.state.history)
     reuse && (opening || !w.direct.solver.started) &&
@@ -60,8 +65,15 @@ function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
         isnothing(device) || sync_device!(m,device)
         # A fresh first column guess prevents state leaking across repeats.
         fill!((isnothing(device) ? m : device.m).fields.gh.bed_speed,0.)
+        corners = PN.OpeningCorner[]
+        if opening
+            initial_n,initial_b = P.newton_residual!(r,x,m,w)
+            corners = PN.opening_corners(m,r)
+            PN.project_trial!(m,x,corners)
+        end
+        w = (;w...,corners)
         nr,nb = evaluate!(r,x,m,w)
-        initial_relative = nr/nb
+        initial_relative = opening ? initial_n/initial_b : nr/nb
         history = Float64[initial_relative]
         for i=1:min(max_steps,m.fracture.max_newton)
             nr<tol*nb && break
@@ -87,6 +99,7 @@ function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
                     alpha = 1.
                     for j in 0:12
                         @. z = x + alpha*w.step
+                        PN.project_trial!(m,z,corners)
                         tr,tb = evaluate!(w.w,z,m,w)
                         # Permit the subsequent local corrections to remove
                         # a temporary residual increase at the free front.
@@ -119,6 +132,7 @@ function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
                 nl += f
                 na += a
                 if n>0
+                    PN.project_trial!(m,x,corners)
                     nr,nb = evaluate!(r,x,m,w)
                 end
                 local_time += (time_ns()-start)*1.e-9
@@ -128,10 +142,11 @@ function velocity!(cache; device=nothing,comm=nothing,boxes=nothing,reuse=false,
         # Recompute from the canonical column guess with all original CPU
         # operators. This also restores every diagnostic on the host.
         nr,nb = P.newton_residual!(r,x,m,w)
+        nr,nb,front = PN.finish_front!(m,w,x,ref,r,nr,nb)
         ok = isfinite(nr) && isfinite(nb) && nb>0 && nr<tol*nb
         push!(cache.stats,(;initial_relative,relative=nr/nb,ok,updates=ng,factors=nf,
             krylov=nk,patch_updates=used,patch_factors=nl,patch_trials=na,
-            local_time,factor_time,history,boxes,patch_sizes=map(p->length(p.ind),patches)))
+            front,local_time,factor_time,history,boxes,patch_sizes=map(p->length(p.ind),patches)))
         ok || throw(P.SaturationConvergenceError(1,ng,nr/nb))
         P.set_residual!(m,r)
         last(cache.stats)

@@ -12,6 +12,8 @@ const MK = Base.get_extension(WAVI, :WAVIMKLExt)
 const restrict_field = WAVI.Grids.reconstruct_on_subdomain
 export Workspace, velocity!, momentum!, close!
 
+include("free_front.jl")
+
 mutable struct Workspace{M,W,B}
     model::M
     work::W
@@ -134,6 +136,9 @@ function seed_patch!(m,p,x,r,nb,diag,shift)
     w = p.w
     A = assemble!(w,p.sub)
     shift_matrix!(w,view(diag,p.ind),shift)
+    # Match the global tangent on any free corners in the local preconditioner.
+    plan = opening_corners(p.sub,w.w)
+    constrain_step!(A,nothing,view(diag,p.ind),plan,p.sub)
     P.solve_direct!(w.direct.solver,w.step,A,w.w)
 end
 
@@ -148,6 +153,7 @@ end
 function shifted!(w,z,m,shift,diag)
     P.newton_jvp!(w.w,z,m,w)
     @. w.w -= shift*diag*z
+    hasproperty(w,:corners) && constrain_product!(w.w,z,diag,w.corners,m)
 end
 function block_step!(w,m,r,shift,diag,target,patches,action! = shifted!)
     n = norm(r)
@@ -195,6 +201,11 @@ end
 function local_solve!(p,y,nb,limit,target)
     (;sub,w) = p
     f = copy(w.w)
+    corners = opening_corners(sub,f)
+    if !isempty(corners)
+        project_trial!(sub,y,corners)
+        P.newton_residual!(f,y,sub,w)
+    end
     nr = norm(f)
     d,z = w.step,w.trial
     shift = 1.e-6
@@ -208,6 +219,7 @@ function local_solve!(p,y,nb,limit,target)
         for attempt=1:15
             shift_matrix!(w,scale,shift-old)
             old = shift
+            constrain_step!(A,f,scale,corners,sub)
             P.solve_direct!(w.direct.solver,d,A,f)
             factors += 1
             mul!(w.w,A,d)
@@ -218,6 +230,7 @@ function local_solve!(p,y,nb,limit,target)
                 for q=0:9
                     alpha = q==0 ? 1. : .5*(lo+hi)
                     @. z = y+alpha*d
+                    project_trial!(sub,z,corners)
                     tn,_ = P.newton_residual!(w.w,z,sub,w)
                     s = dot(w.w,d)
                     probes += 1
@@ -238,11 +251,15 @@ function local_solve!(p,y,nb,limit,target)
                 end
             end
             done && break
+            if !isempty(corners)
+                # Restore the linearisation at y after failed trial evaluations.
+                nr,_ = P.newton_residual!(f,y,sub,w)
+            end
             shift *= 10.
         end
         done || break
     end
-    return updates,factors,probes
+    return updates+Int(!isempty(corners)),factors,probes
 end
 
 function patches!(patches,m,boxes)
@@ -265,6 +282,7 @@ function global_step!(m,w,r,nb,x,diag,shift,patches,refresh,forcing)
     if refresh
         A = P.assemble_newton!(w,m)
         shift_matrix!(w,diag,shift)
+        constrain_step!(A,nothing,diag,w.corners,m)
         P.solve_direct!(w.direct.solver,w.step,A,r)
         shifted!(w,w.step,m,shift,diag)
         w.w .-= r
@@ -276,7 +294,7 @@ function global_step!(m,w,r,nb,x,diag,shift,patches,refresh,forcing)
     block_step!(w,m,r,shift,diag,forcing,patches)
 end
 
-function P.newton_solve!(m,cache::Workspace)
+function P.newton_solve!(m,cache::Workspace; reference=nothing)
     cache.closed && error("Workspace has been closed")
     m === cache.model || error("Use a separate workspace for each WAVI model")
     w = cache.work
@@ -284,17 +302,24 @@ function P.newton_solve!(m,cache::Workspace)
     z = w.trial
     x = copy(P.get_start_guess(m))
     initial = copy(x)
+    ref = isnothing(reference) ? initial : checked_reference(reference,x)
     r = similar(x)
-    nr,nb = P.newton_residual!(r,x,m,w)
-    initial_relative = nr/nb
-    opening = any(>=(0.5),m.fracture.state.history)
-    shift = opening ? 1.e-5 : 1.e-8
     patches = Any[]
-    used,ng,nk,nf,nl,na = 0,0,0,0,0,0
-    local_time = 0.
-    built = false
-    history = Float64[initial_relative]
     try
+        nr,nb = P.newton_residual!(r,x,m,w)
+        initial_relative = nr/nb
+        opening = any(>=(0.5),m.fracture.state.history)
+        corners = opening ? opening_corners(m,r) : OpeningCorner[]
+        w = (;w...,corners)
+        if !isempty(corners)
+            project_trial!(m,x,corners)
+            nr,nb = P.newton_residual!(r,x,m,w)
+        end
+        shift = opening ? 1.e-5 : 1.e-8
+        used,ng,nk,nf,nl,na = 0,0,0,0,0,0
+        local_time = 0.
+        built = false
+        history = Float64[initial_relative]
         for i=1:m.fracture.max_newton
             nr<tol*nb && break
             isfinite(nr) && isfinite(nb) && nb>0 || error("Invalid momentum residual")
@@ -322,6 +347,7 @@ function P.newton_solve!(m,cache::Workspace)
                     alpha = 1.
                     for j in 0:12
                         @. z = x + alpha*w.step
+                        project_trial!(m,z,corners)
                         tr,tb = P.newton_residual!(w.w,z,m,w)
                         # Allow the subsequent shelf solve to remove a
                         # temporarily increased residual at the free front.
@@ -356,16 +382,18 @@ function P.newton_solve!(m,cache::Workspace)
                     changed |= n>0
                 end
                 if changed
+                    project_trial!(m,x,corners)
                     nr,nb = P.newton_residual!(r,x,m,w)
                 end
                 local_time += (time_ns()-start)*1.e-9
             end
             push!(history,nr/nb)
         end
+        nr,nb,front = finish_front!(m,w,x,ref,r,nr,nb)
         ok = isfinite(nr) && isfinite(nb) && nr<tol*nb
         push!(cache.stats,(;initial_relative,relative=nr/nb,ok,updates=ng,factors=nf,
             krylov=nk,patch_updates=used,patch_factors=nl,patch_trials=na,
-            local_time,history,patch_sizes=map(p->length(p.ind),patches)))
+            front,local_time,history,patch_sizes=map(p->length(p.ind),patches)))
         if ok
             P.set_residual!(m,r)
         else
@@ -382,9 +410,16 @@ function P.newton_solve!(m,cache::Workspace)
     end
 end
 
-"""Solve once at fixed cover and history. The velocity lives in the WAVI model."""
-function velocity!(cache::Workspace)
-    ok,residual,iters = P.newton_solve!(cache.model,cache)
+"""
+    velocity!(cache; reference=nothing)
+
+Solve once at fixed cover and history. The velocity lives in the WAVI
+model. Pass the previous equilibrium in free-face order as `reference`
+when starting from a different initial guess. Otherwise the incoming
+velocity is the reference for unconstrained, zero-strain motion.
+"""
+function velocity!(cache::Workspace; reference=nothing)
+    ok,residual,iters = P.newton_solve!(cache.model,cache;reference)
     ok || throw(P.SaturationConvergenceError(1,iters,residual))
     last(cache.stats)
 end
