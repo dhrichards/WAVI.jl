@@ -1,6 +1,6 @@
 # Rounded shared-opening law. This file has no package dependencies. Both
 # backends use precisely this scalar code. Units are Pa, m and years.
-const ROUNDING_WIDTH = 0.8251978960636008
+const ROUNDING_WIDTH = 0.8131  # least-squares fit to the 49 Kraken extension stresses
 const PLATEAU_OPENING = (1 + ROUNDING_WIDTH)^3 - 1
 
 # R = [mean + normal   shear; shear   mean - normal].

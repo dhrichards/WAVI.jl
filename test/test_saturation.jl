@@ -24,9 +24,9 @@ using WAVI.Utilities: stencil_scratch!
         @test op ≈ ef*(x^3-f^3) atol=1e-12
         @test b == (x <= 1-w ? 0 : 1)
     end
-    # The regularisation tail and shared normal rate from the previous SSA model.
+    # The regularisation tail and shared normal rate. Reference from f = 1 + beta (q - f^3 - (1+w)^3 + 1).
     xx,yy,xy,op,b = saturation_response(1.,0.,0.,tf,A)
-    @test xx ≈ 200008.78390000874
+    @test xx ≈ 200008.80792138664
     @test op ≈ 0.9799973647142604
     @test xx/(2tf) ≈ 1 + 1e-6 * (op/ef - ((1+ROUNDING_WIDTH)^3 - 1))
     for (a,b) in ((0.02,-0.01), (0.2,0.01), (0.05,0.05), (0.01,0.003))
@@ -174,6 +174,39 @@ end
         @test cpu[1] ≈ gpu[1] rtol=5e-5
         @test cpu[2] ≈ gpu[2] rtol=1e-7
     end
+end
+
+# Ice on a shallow bed upstream of a floating shelf. Both exceed a low strength.
+@testset "Fracture of grounded ice" begin
+    nx,ny=16,8
+    zu,zv=falses(nx+1,ny),falses(nx,ny+1)
+    zu[1,:] .= true
+    zv[:,[1,end]] .= true
+    g=Grid(;nx,ny,nσ=4,dx=1000.,dy=1000.,u_iszero=zu,v_iszero=zv)
+    p=Params(default_thickness=200.,default_temperature=265.700709,accumulation_rate=0.)
+    ic=InitialConditions(initial_thickness=fill(200.,nx,ny),initial_u_veloc=[2.2*(i-1) for i=1:nx+1,j=1:ny],initial_v_veloc=zeros(nx,ny+1))
+    bed=[i <= 6 ? -150. : -900. for i=1:nx,j=1:ny]
+    m=Model(g,bed,BasicSpec();params=p,fracture=SaturationFracture(strength=20e3,solver=:direct),
+       initial_conditions=ic,solver_params=SolverParams(tol_picard=1e-8))
+    WAVI.Wavelets.update_wavelets!(m)
+    sim=Simulation(m,TimesteppingParams(dt=0.1,n_iter_total=2))
+    m=sim.model
+    update_state!(m,sim.clock)
+    st,gf=m.fracture.state,m.fields.gh.grounded_fraction
+    grounded=gf .> 0
+    @test all(gf[1:5,:] .== 1) && all(gf[8:end,:] .== 0)
+    @test any(st.history[grounded] .== 1)
+    @test all(st.history[st.driving_stress .> 20e3] .== 1)
+    # Flagged grounded ice stays on Glen's law and does not open.
+    @test all(iszero,st.opening_rate[grounded]) && all(iszero,st.branch[grounded])
+    @test all(iszero,st.dxx[grounded]) && all(>(0),st.opening_rate[.!grounded])
+    update_thickness!(m,sim.timestepping_params)
+    @test all(==(1),st.cover[grounded]) && all(<(1),st.cover[.!grounded])
+    # The same flagged ice opens as soon as it floats.
+    flagged=grounded .& (st.history .>= 0.5)
+    m.fields.gh.b .= -900.
+    update_state!(m,sim.clock)
+    @test all(iszero,gf) && all(>(0),st.opening_rate[flagged])
 end
 
 include("test_newton.jl")

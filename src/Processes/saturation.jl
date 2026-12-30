@@ -58,8 +58,10 @@ function saturation_passes!(model,f,work)
             throw(SaturationConvergenceError(pass, iters, residual))
         end
         strength = f.strength
-        @. st.invalid = gh.mask & (gh.grounded_fraction == 0) & (st.history < 0.5) &
-                        (st.driving_stress > strength)
+        # Grounded ice fractures by the same criterion but stays on Glen's law
+        # without opening. The flag travels with the ice, so the saturation law
+        # applies once it floats.
+        @. st.invalid = gh.mask & (st.history < 0.5) & (st.driving_stress > strength)
         n = count(st.invalid)
         @debug "Saturation equilibration" pass iters residual n
         n == 0 && return model

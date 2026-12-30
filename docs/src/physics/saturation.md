@@ -60,7 +60,7 @@ S^2 = \langle R_1 \rangle_+^2 +
  \frac{\langle (1-\nu)R_2-\nu R_1 \rangle_+^2}{1-2\nu}.
 ```
 
-Every intact cell with zero grounded fraction and `S > strength` is flagged. Repeat the velocity solve and the test until the set no longer grows. The threshold only controls initiation. Grounded and partly grounded cells retain the usual WAVI law. Material history persists through unloading.
+Every intact cell with `S > strength` is flagged, grounded or floating. Repeat the velocity solve and the test until the set no longer grows. The threshold only controls initiation. Grounded and partly grounded cells retain the usual WAVI law without opening, whether flagged or not. The flag moves with the ice, so the saturation law applies once it floats. Material history persists through unloading.
 
 With `Tf = ρᵢ g H (1 − ρᵢ/ρw)/4`, the reference rate is `A Tf³`. The rate factor is the inverse cube of the depth-weighted Glen stiffness. On the rounded branch the dimensionless uniaxial response is
 
@@ -71,7 +71,7 @@ x & x \le 1-w,\\
 1-(1+w-x)^2/(4w) & 1-w < x < 1+w,\\
 1 & x \ge 1+w,
 \end{cases}
-\quad w=0.8251978960636008 .
+\quad w=0.8131 .
 ```
 
 The shared opening parameter is `o = x³ − f₀³`. Add `β max(0, o − ((1+w)³ − 1))` to `f₀`. The regularisation leaves the trace of opening equal to `o A Tf³`. For total principal strain rates `a ≥ b` in units of the reference rate, solve for `x` with safeguarded Newton iteration. In the single-opening case set `X = a + b/2 − o` and solve `f³ = X³/(X² + 3b²/4)`. When `o > a − b`, both axes open and `f³ = 9(a+b−o)/16`. Rotation back to the grid retains all three stress components, including shear.
