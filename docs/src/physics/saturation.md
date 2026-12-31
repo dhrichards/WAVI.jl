@@ -41,9 +41,17 @@ using WAVI, MKL_jll
 law = SaturationFracture(strength=200e3, beta=1e-6, nu=0.325, solver=:pardiso)
 ```
 
-The direct methods assemble the full nonsymmetric velocity Jacobian from the local derivatives used by Newton–Krylov. They bypass the wavelet cycle. The sparse pattern and symbolic analysis are reused across Newton updates and fracture checks within one momentum solve. Each correction gets fresh values and a new numerical factorisation. Memory use depends on fill during factorisation.
+The direct methods assemble the full nonsymmetric velocity Jacobian from the local derivatives used by Newton–Krylov. They bypass the wavelet cycle. The sparse pattern, symbolic analysis and last factors stay with the model from one momentum solve to the next. Checkpoints and copies of the model leave them out. `WAVI.Processes.release_direct_workspace!(model)` frees them. Memory use depends on fill during factorisation.
 
-The matrix uses the sign convention of `newton_jvp!`. Each correction is checked against that independent matrix-free action with a relative linear residual limit of `1e-6`. The outer tolerance, line search, activation checks and transport are unchanged. The Krylov count is zero. Enable debug logging for `newton_direct` to see assembly time, factorisation and solution time, and the linear residual for each update.
+By default each correction gets a new numerical factorisation. With `factor_reuse=20` the last factors precondition GMRES on the current Jacobian action instead, for at most 20 iterations per correction. The matrix is factorised again after a correction that took more than half of these, or at once if GMRES fails. The momentum tolerance is unchanged, so results differ from fresh factorisation only within it. Reuse helps most where the velocity changes slowly.
+
+```julia
+law = SaturationFracture(strength=200e3, beta=1e-6, nu=0.325, solver=:pardiso, factor_reuse=20)
+```
+
+Ice0 is symmetric about its centreline. `ice0_saturation(...; half=true)` in the driver models one half with a free-slip wall along the centreline, which gives the solution of the full channel from symmetric fields.
+
+The matrix uses the sign convention of `newton_jvp!`. Each correction from fresh factors is checked against that independent matrix-free action with a relative linear residual limit of `1e-6`. If the check fails the symbolic analysis is repeated once. The outer tolerance, line search, activation checks and transport are unchanged. The Krylov count is zero unless factors are reused. Enable debug logging for `newton_direct` to see assembly time, factorisation and solution time, and the linear residual for each update.
 
 ## Picard comparison
 

@@ -2,10 +2,10 @@ module WAVIMKLExt
 
 using WAVI, SparseArrays
 using MKL_jll: libmkl_rt
-import WAVI.Processes: direct_backend, solve_direct!, release_direct!
+import WAVI.Processes: direct_backend, solve_direct!, backsolve!, release_direct!
 
 # Use PARDISO's explicit 64-bit interface independently of Julia's BLAS.
-# Each handle lives for exactly one fixed-geometry momentum solve.
+# Each handle holds one symbolic analysis and the last factors until released.
 mutable struct PardisoLU
     handle::Vector{Int64}
     opts::Vector{Int64}
@@ -24,7 +24,7 @@ function direct_backend(::Val{:pardiso})
     opts[11]=1   # scaling
     opts[12]=2   # CSC(A) is CSR(transpose(A)), solve the transpose
     opts[13]=1   # numerical matching
-    return PardisoLU(zeros(Int64,64),opts,Int64[],Int64[],Int64[],false)
+    return finalizer(release_direct!,PardisoLU(zeros(Int64,64),opts,Int64[],Int64[],Int64[],false))
 end
 
 function run_phase!(d,phase,values,b,x)
@@ -47,6 +47,18 @@ function solve_direct!(d::PardisoLU,x,A,r)
         run_phase!(d,11,nonzeros(A),r,x)
     end
     run_phase!(d,23,nonzeros(A),r,x)
+    return x
+end
+
+# No iterative refinement, since A may have changed since the factorisation.
+function backsolve!(d::PardisoLU,x,A,r)
+    refine=d.opts[8]
+    d.opts[8]=0
+    try
+        run_phase!(d,33,nonzeros(A),r,x)
+    finally
+        d.opts[8]=refine
+    end
     return x
 end
 

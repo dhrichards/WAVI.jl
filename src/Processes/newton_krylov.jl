@@ -2,10 +2,14 @@
 # action. Store its actual images Z instead of reapplying it at the end.
 function newton_workspace(model)
     v = stencil_scratch!(model).rhs
-    n = length(v)
-    k = min(n,model.fracture.krylov_dim)
     return (;tangent_workspace(model)..., x=similar(v),trial=similar(v),step=similar(v),
-            V=similar(v,n,k+1),Z=similar(v,n,k),w=similar(v),dots=similar(v,k),
+            w=similar(v),krylov_basis(v,model.fracture.krylov_dim)...)
+end
+
+function krylov_basis(v,dim)
+    n = length(v)
+    k = min(n,dim)
+    return (;V=similar(v,n,k+1),Z=similar(v,n,k),dots=similar(v,k),
             H=zeros(k+1,k),cs=zeros(k),sn=zeros(k),rhs=zeros(k+1),hostdot=zeros(k))
 end
 
@@ -102,7 +106,7 @@ function newton_solve!(model,ws)
         steps += 1
         prepare_tangent!(ws,model)
         if hasproperty(ws,:direct)
-            it,lin = direct_direction!(ws,model,r)
+            it,lin = direct_direction!(ws,model,r;forcing=clamp(0.3*tol*bn/rn,1.e-3,0.1))
         else
             p = get_preconditioner(model,get_op(model))
             forcing = clamp(0.4*tol*bn/rn,0.12,0.45)

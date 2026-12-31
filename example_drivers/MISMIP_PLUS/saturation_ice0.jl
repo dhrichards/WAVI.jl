@@ -2,20 +2,27 @@
 using WAVI, JLD2, LinearAlgebra, Logging
 using WAVI.Utilities: stencil_scratch!
 
-function ice0_saturation(spec, input; strength_kpa=200., dt=0.1, steps=10, solver=:newton)
+# Ice0 is symmetric about y = 0. half=true models only y > 0, with the centreline as a free-slip wall like the
+# sides, from the mean of the input and its mirror image. Areas and volumes are then half those of the channel.
+function ice0_saturation(spec, input; strength_kpa=200., dt=0.1, steps=10, solver=:newton, factor_reuse=0, half=false)
     d = JLD2.load(input)
     nx, ny = size(d["h"])
     dx = 640000. / nx
     @assert dx * ny == 80000 && size(d["eta"]) == (nx, ny, 4)
+    if half
+        iseven(ny) || error("half=true needs an even number of cells across the channel")
+        d = Dict(k => upper_half(d[k], k == "v" ? -1 : 1) for k in ("h", "u", "v", "eta"))
+        ny ÷= 2
+    end
     zu, zv = falses(nx+1, ny), falses(nx, ny+1)
     zu[1,:] .= true
     zv[:,[1,end]] .= true
-    grid = Grid(; nx, ny, nσ=4, x0=0., y0=-40000., dx, dy=dx, u_iszero=zu, v_iszero=zv)
+    grid = Grid(; nx, ny, nσ=4, x0=0., y0=half ? 0. : -40000., dx, dy=dx, u_iszero=zu, v_iszero=zv)
     ic = InitialConditions(initial_thickness=d["h"], initial_u_veloc=d["u"],
                            initial_v_veloc=d["v"], initial_viscosity=d["eta"])
     params = Params(default_temperature=265.700709, default_damage=0., glen_n=3.,
                     accumulation_rate=0.3, default_thickness=100.)
-    fracture = SaturationFracture(strength=1000 * strength_kpa, beta=1e-6, nu=0.325, anderson_depth=28, solver=solver)
+    fracture = SaturationFracture(; strength=1000 * strength_kpa, beta=1e-6, nu=0.325, anderson_depth=28, solver, factor_reuse)
     m = Model(grid, WAVI.mismip_plus_bed, spec; params, fracture, initial_conditions=ic,
               solver_params=SolverParams(maxiter_picard=2000, tol_picard=1e-7,
                                          nsmooth=2, tol_coarse=1e-4, maxiter_coarse=32),
@@ -25,6 +32,11 @@ function ice0_saturation(spec, input; strength_kpa=200., dt=0.1, steps=10, solve
     @assert Array(m.fields.gh.h) == d["h"]
     Simulation(m, TimesteppingParams(; dt, n_iter_total=steps))
 end
+
+# Part of a field at y > 0 after averaging with its mirror image, and the whole field from that part. sign is -1 for v.
+upper_half(a, sign=1) = selectdim((a .+ sign .* reverse(a, dims=2)) ./ 2, 2, size(a, 2)÷2+1:size(a, 2)) |> collect
+whole(a) = cat(reverse(a, dims=2), a, dims=2)
+whole_v(v) = cat(.-reverse(v[:,2:end], dims=2), v, dims=2)
 
 function save_saturation(sim, folder, io)
     model = sim.model

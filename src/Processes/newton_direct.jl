@@ -203,8 +203,9 @@ function assemble_newton!(ws,model)
     return A
 end
 
-# LU on the true, generally nonsymmetric matrix. Reuse symbolic analysis
-# only. Values and numerical factors change with every Newton correction.
+# LU on the true, generally nonsymmetric matrix. solve_direct! analyses the
+# pattern on first use and factorises on every call. backsolve! applies the
+# last factors to another vector.
 mutable struct SparseDirect
     factor::Any
 end
@@ -215,19 +216,66 @@ function solve_direct!(d::SparseDirect,x,A,r)
     ldiv!(x,d.factor,r)
     return x
 end
-release_direct!(d::SparseDirect)=nothing
+backsolve!(d::SparseDirect,x,A,r)=ldiv!(x,d.factor,r)
+release_direct!(d::SparseDirect)=(d.factor=nothing)
+
+# Factors of an earlier Jacobian as the preconditioner in newton_direction!.
+mutable struct KeptFactor{D,M}
+    solver::D
+    A::M
+    usable::Bool
+end
+newton_precondition!(out,k::KeptFactor,r)=backsolve!(k.solver,out,k.A,r)
 
 function direct_workspace(model)
     s=stencil_scratch!(model)
     s.rhs isa Vector{Float64} || throw(ArgumentError("Direct Newton requires Float64 CPU arrays"))
     g=model.fields
+    f=model.fracture
     plan=direct_pattern(s.gu_inner_index_map,s.gv_inner_index_map,g.gu.ni,g.gv.ni)
-    direct=(;plan...,solver=direct_backend(Val(model.fracture.solver)))
+    solver=direct_backend(Val(f.solver))
+    direct=(;plan...,solver,kept=KeptFactor(solver,plan.A,false))
+    basis=f.factor_reuse>0 ? krylov_basis(s.rhs,f.factor_reuse) : (;)
     return (;tangent_workspace(model)...,x=similar(s.rhs),step=similar(s.rhs),
-            trial=similar(s.rhs),w=similar(s.rhs),direct)
+            trial=similar(s.rhs),w=similar(s.rhs),basis...,direct)
 end
 
-function direct_direction!(ws,model,r)
+# The workspace of a model between solves, with its sparsity pattern, symbolic
+# analysis and last factors. It lives in the stencil scratch, which fixes the
+# numbering of the unknowns and is left out of checkpoints.
+struct DirectNewtonCache
+    solver::Symbol
+    factor_reuse::Int
+    work::Any
+end
+# The factors live outside Julia's memory, so a copied model starts without them.
+Base.deepcopy_internal(c::DirectNewtonCache,::IdDict)=DirectNewtonCache(c.solver,c.factor_reuse,nothing)
+
+function direct_workspace!(model)
+    s,f=stencil_scratch!(model),model.fracture
+    c=s.direct_newton
+    if isnothing(c) || isnothing(c.work) || c.solver!==f.solver || c.factor_reuse!=f.factor_reuse
+        release_direct_workspace!(model)
+        c=s.direct_newton=DirectNewtonCache(f.solver,f.factor_reuse,direct_workspace(model))
+    end
+    return c.work
+end
+
+"""
+    release_direct_workspace!(model)
+
+Free the matrix, factors and workspace that the direct Newton solvers keep
+between solves. The next solve builds them again.
+"""
+function release_direct_workspace!(model)
+    s=stencil_scratch!(model)
+    c=s.direct_newton
+    isnothing(c) || isnothing(c.work) || release_direct!(c.work.direct.solver)
+    s.direct_newton=nothing
+    return nothing
+end
+
+function factor_direction!(ws,model,r)
     t0=time_ns()
     A=assemble_newton!(ws,model)
     t1=time_ns()
@@ -236,7 +284,30 @@ function direct_direction!(ws,model,r)
     newton_jvp!(ws.w,ws.step,model,ws)
     ws.w .-= r
     lin=norm(ws.w)/norm(r)
-    isfinite(lin) && lin<1.e-6 || error("Direct Newton failed the independent linear residual check: $lin")
     @debug "Direct Newton solve" assembly=(t1-t0)*1.e-9 factor_solve=(t2-t1)*1.e-9 relative=lin
+    return lin
+end
+
+# Newton direction for the residual r. Kept factors may solve to the relative
+# tolerance forcing. Fresh ones must pass a residual check of 1e-6.
+function direct_direction!(ws,model,r;forcing=0.1)
+    kept,reuse=ws.direct.kept,model.fracture.factor_reuse
+    if reuse>0 && kept.usable
+        kept.usable=false
+        it,lin=newton_direction!(ws,model,kept,r,forcing;cycles=1)
+        if lin<=2forcing
+            kept.usable=2it<=reuse
+            return it,lin
+        end
+    end
+    kept.usable=false
+    lin=factor_direction!(ws,model,r)
+    if !(lin<1.e-6)
+        # The analysis scales and permutes for the matrix it was made with. Repeat it for this one.
+        release_direct!(ws.direct.solver)
+        lin=factor_direction!(ws,model,r)
+    end
+    isfinite(lin) && lin<1.e-6 || error("Direct Newton failed the independent linear residual check: $lin")
+    kept.usable=true
     return 0,lin
 end

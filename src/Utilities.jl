@@ -155,6 +155,8 @@ Base.@kwdef mutable struct StencilScratch{T <: Real}
     haar_v::AbstractArray{T, 2}
     haar_v_tmp::AbstractArray{T, 2}
     glen_a_ref::AbstractArray{T, 2}
+    # Workspace of the direct Newton solvers, built by the first solve that needs it.
+    direct_newton::Any = nothing
 end
 
 """

@@ -34,12 +34,8 @@ function solve_momentum!(model, f::SaturationFracture)
             throw(ArgumentError("Newton requires positive Glen and sliding regularisations"))
         direct || update_preconditioner!(model)
     end
-    work = direct ? direct_workspace(model) : newton ? newton_workspace(model) : nothing
-    try
-        return saturation_passes!(model,f,work)
-    finally
-        direct && release_direct!(work.direct.solver)
-    end
+    work = direct ? direct_workspace!(model) : newton ? newton_workspace(model) : nothing
+    return saturation_passes!(model,f,work)
 end
 
 function saturation_passes!(model,f,work)
