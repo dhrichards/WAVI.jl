@@ -109,18 +109,25 @@ function newton_solve!(model,ws)
             it,lin = newton_direction!(ws,model,p,r,forcing)
         end
         total += it
-        alpha = 1.
+        # The momentum balance minimises an energy with gradient r. On the plateau the
+        # residual norm can rise along a good step, so judge steps by the energy's slope.
+        slope = -dot(ws.step,r)
+        alpha, lo, hi = 1., 0., 1.
         accepted = false
-        for ls in 0:13
+        for ls in 0:27
             @. ws.trial = x + alpha*ws.step
             nr,nb = newton_residual!(r,ws.trial,model,ws)
-            if isfinite(nr) && nr < (1-1.e-4*alpha)*rn
+            trial_slope = -dot(ws.step,r)
+            good = slope > 0 ? abs(trial_slope) <= 0.6*slope || (ls == 0 && trial_slope > 0) :
+                               nr < (1-1.e-4*alpha)*rn
+            if isfinite(nr) && (good || nr < tol*nb)
                 copyto!(x,ws.trial)
                 rn,bn = nr,nb
                 accepted = true
                 break
             end
-            alpha *= 0.5
+            slope > 0 && trial_slope > 0 ? (lo = alpha) : (hi = alpha)
+            alpha = 0.5*(lo+hi)
         end
         @debug "Newton iteration" steps it lin alpha relative=rn/bn
         if !accepted
